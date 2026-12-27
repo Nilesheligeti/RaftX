@@ -1,348 +1,302 @@
+[RaftX_README (2).md](https://github.com/user-attachments/files/36892690/RaftX_README.2.md)
 # RaftX
 
-RaftX is a distributed key-value database and operations console. The engine,
-called **RaftDB** in the backend code, is written in Java 17 and Spring Boot 3.
-Three nodes on ports 8081, 8082 and 8083 agree on one shared log with the Raft
-algorithm. They survive a leader failure and keep committed data on disk. The
-**RaftX Console** in `frontend/` is a Next.js UI that shows live cluster state
-and reads, writes and deletes keys through the real node APIs.
+### Distributed Key-Value Store & Raft Consensus Dashboard
 
-The product name in the UI is RaftX. The jar name, Java package (`com.raftdb`)
-and some backend docs still use RaftDB.
+RaftX is a Java-based distributed key-value store that implements the
+Raft consensus algorithm across three nodes. It includes a Next.js
+dashboard for observing leader elections, log replication, cluster
+health, and key-value operations.
 
-## Implemented and future plans
+Built with **Java 17 · Spring Boot · Next.js · TypeScript**
 
-**Implemented now**
+> Educational distributed systems project for local execution. Features
+> below are documented by the project; see the verification report for
+> recorded test results and limitations.
 
-- Raft leader election, heartbeats, log replication, quorum commit (2 of 3 nodes).
-- Persistent node state, replay on restart, snapshots and log compaction,
-  including snapshot transfer to a lagging follower.
-- Linearizable reads with ReadIndex (`GET /kv/{key}?consistent=true`).
-- REST API: `GET /status` and `GET/PUT/DELETE /kv/{key}`, with forwarding to
-  the leader.
-- RaftX Console pages: Cluster (`/`), Nodes (`/nodes`), Key-Value (`/kv`) and
-  Consensus (`/consensus`).
-- Polling every second, dark and light themes, keyboard use, responsive layouts.
+## Why RaftX?
 
-**Future plans (no UI or API yet)**
+In a distributed system, multiple servers must agree on data even when a
+server fails. RaftX demonstrates how three independent nodes coordinate
+through leader election, replicated logs, and majority-based commits,
+while persisting state across restarts.
 
-- Key listing, prefix search or state dump; bulk operations, TTL, versions.
-- Log entry viewer, server log viewer, metrics or history charts.
-- Node control (start, stop, restart, force election, snapshot, membership change).
-- Authentication, roles, TLS, runtime configuration.
-- Push updates (WebSocket or Server-Sent Events); polling is used instead.
-- Write deduplication or idempotency keys.
-- Docker images, Docker Compose or Kubernetes manifests.
+## Key Features
+
+| Feature              | What it does                                       |
+|----------------------|----------------------------------------------------|
+| Leader election      | Elects a leader using randomized election timeouts |
+| Log replication      | Replicates writes across the cluster               |
+| Quorum commits       | Requires a majority (2 of 3 nodes) to commit       |
+| Fault recovery       | Supports leader re-election and follower recovery  |
+| Persistent storage   | Stores node state and logs on disk                 |
+| Snapshots            | Compacts logs and synchronizes lagging followers   |
+| Consistent reads     | Supports linearizable reads through ReadIndex      |
+| REST API             | Reads, writes, deletes and forwards requests       |
+| Operations dashboard | Visualizes cluster and consensus state             |
+
+## Dashboard
+
+| Page      | Capabilities                                              |
+|-----------|-----------------------------------------------------------|
+| Cluster   | Leader, term, commit index, health and replication status |
+| Nodes     | Node roles, peers, votes and availability                 |
+| Key-Value | Write, read locally, read consistently and delete keys    |
+| Consensus | Cluster topology, replication lag and snapshot progress   |
+
+The dashboard polls the backend every second while visible and provides
+dark/light themes, responsive layouts and error states.
 
 ## Architecture
 
-```mermaid
-flowchart LR
-    B["Browser"]
-    C["RaftX Console<br/>Next.js, port 3000"]
-    N1["Node 1<br/>Spring Boot :8081"]
-    N2["Node 2<br/>Spring Boot :8082"]
-    N3["Node 3<br/>Spring Boot :8083"]
-    D[("Per node on disk<br/>meta.properties, log.jsonl,<br/>snapshot.json, state.json")]
-
-    B -->|"GET /status<br/>GET/PUT/DELETE /kv/{key}"| C
-    C -->|"HTTP"| N1
-    C -->|"HTTP"| N2
-    C -->|"HTTP"| N3
-    N1 <-->|"POST /raft/*"| N2
-    N2 <-->|"POST /raft/*"| N3
-    N1 <-->|"POST /raft/*"| N3
-    N1 --> D
-    N2 --> D
-    N3 --> D
+``` mermaid
+flowchart TB
+    U[User / Browser] --> UI[RaftX Console - Next.js :3000]
+    UI --> N1[Node 1 - Spring Boot :8081]
+    UI --> N2[Node 2 - Spring Boot :8082]
+    UI --> N3[Node 3 - Spring Boot :8083]
+    N1 <--> |Raft RPC| N2
+    N2 <--> |Raft RPC| N3
+    N1 <--> |Raft RPC| N3
+    N1 --> D1[(Node 1 storage)]
+    N2 --> D2[(Node 2 storage)]
+    N3 --> D3[(Node 3 storage)]
 ```
 
-The browser calls only `/status` and `/kv`. Nodes call each other at
-`/raft/request-vote`, `/raft/append-entries` and `/raft/install-snapshot`.
-Inside one node: `RaftNode` uses `RaftLog` and snapshots, and applies committed
-entries to the key-value `StateMachine`.
+Each node has its own persistent storage. Nodes communicate through
+RequestVote, AppendEntries and InstallSnapshot RPCs.
 
-- A write or consistent read sent to a follower is forwarded to the leader. A
-  consistent read waits for a fresh majority reply (ReadIndex) before it reads.
-- The console polls `/status` once per second while the tab is visible and
-  never retries failed reads or writes.
+### How a write works
 
-Backend design details are in `ARCHITECTURE.md`. Frontend docs are in `docs/frontend/`.
+1.  A client sends a PUT request to any node.
+2.  If necessary, the receiving follower forwards it to the leader.
+3.  The leader appends the operation to its log and replicates it.
+4.  A majority acknowledges the entry, allowing it to be committed.
+5.  Nodes apply committed entries to their key-value state machines.
 
-### Technology stack
+### What happens when a leader fails?
 
-| Layer | Tools |
-| --- | --- |
-| Backend | Java 17 (Temurin 17.0.20), Spring Boot 3.3.5, Maven 3.9.11 |
-| Frontend | Next.js 16.5.3 (App Router), React 19.3.1, TypeScript 5.9.3 (strict), Tailwind CSS 4.3.5 |
-| UI | shadcn/ui (radix-ui 1.10.0), Lucide icons, Geist fonts, Sonner toasts |
-| Data | TanStack Query 5.108.10, Axios 1.23.0, Zod 4.6.7 |
-| Graph and motion | React Flow 13.1.0 (Consensus page only), Framer Motion 15.0.3 |
-| Quality | ESLint 9.39.3 (`eslint-config-next`), `tsc --noEmit`, JUnit |
+1.  Followers stop receiving heartbeats.
+2.  Election timeouts trigger a new election.
+3.  A candidate obtains votes from a majority and becomes leader.
+4.  The remaining cluster can continue operating with a quorum.
+5.  A recovering node catches up through log replication or snapshot
+    transfer.
 
-Dependencies are pinned in `frontend/package.json` with a lockfile. Recharts is
-not used because the backend has no metrics API.
+## Technology Stack
 
-## Features
+| Layer               | Technologies                              |
+|---------------------|-------------------------------------------|
+| Backend             | Java 17, Spring Boot 3, Maven             |
+| Distributed systems | Raft, HTTP RPC, replicated log, ReadIndex |
+| Storage             | File-based persistence, JSON snapshots    |
+| Frontend            | Next.js App Router, React, TypeScript     |
+| Styling             | Tailwind CSS, shadcn/ui                   |
+| Visualization       | React Flow                                |
+| Data and validation | TanStack Query, Axios, Zod                |
+| Testing             | JUnit, integration tests, API smoke tests |
 
-### Frontend
+## Getting Started
 
-| Route | Features |
-| --- | --- |
-| `/` **Cluster** | Reachable count, leader, highest term and commit index; notices for no reply, no leader, split leaders and term disagreement; one card per node (role, heartbeat, term, vote, log, commit, snapshot, uptime, data folder); leader replication table with match index, next index and lag. |
-| `/nodes` **Nodes** | Table of all configured nodes. Selecting a row opens a detail sheet with identity, Raft state and peers. Unreachable nodes stay in the table with their error. |
-| `/kv` **Key-Value** | Pick a node, enter key and value, then Save (PUT), Read local, Read consistent or Delete (with confirmation). A result panel shows HTTP status, round-trip time, raw reply and a plain-language explanation. Toasts, session history, and validation for blank keys or keys with `/`. Actions are disabled while a request is pending. |
-| `/consensus` **Consensus** | Role and term cards with alerts; React Flow topology with leader-to-peer edges labelled with match index and lag; commit and snapshot progress bars; role and vote table. |
+### Prerequisites
 
-Other behavior: manual Refresh in the top bar, dark theme by default with a
-saved light option, loading skeletons, empty and error states, a mobile
-navigation sheet, and no controls for unsupported operations.
+- Java 17
+- Maven 3.9.11
+- Node.js and npm (documented versions: Node.js 26.15.1 and npm 11.21.3)
+- Bash or Git Bash on Windows
+- Ports 3000 and 8081–8083 available
 
-### Backend
+### 1. Clone the repository
 
-- Leader election with random timeouts and `RequestVote`; heartbeats and log
-  replication with `AppendEntries`; quorum commit and in-order apply.
-- A new leader appends one no-op entry so entries from older terms commit.
-- A leader steps down when it has no reply from a majority within one election
-  timeout (800 ms by default).
-- `GET /kv/{key}` reads the local state. `?consistent=true` uses ReadIndex.
-- Snapshots carry the whole state; `InstallSnapshot` brings a lagging follower
-  up to date when the log was trimmed.
-- Term, vote, log and commit index are saved to disk before any reply.
-- Startup restores the snapshot, replays committed entries, then catches up.
-
-## Prerequisites
-
-| Tool | Version used |
-| --- | --- |
-| Java | OpenJDK 17 (Temurin 17.0.20) |
-| Maven | 3.9.11 |
-| Node.js / npm | Node.js 26.15.1, npm 11.21.3 (console only) |
-| Shell | Git Bash on Windows, or bash on Linux/macOS, with `curl` |
-
-If `node` is not on PATH, add it first, for example
-`export PATH="/c/Program Files/nodejs:$PATH"` in Git Bash. No database, cloud
-service or paid tool is used.
-
-## Installation
-
-```bash
-cd backend && mvn -B package -DskipTests && cd ..   # build the jar
-cd frontend && npm install                          # exact locked dependencies
+``` bash
+git clone https://github.com/Nilesheligeti/RaftX.git
+cd RaftX
 ```
 
-## Environment variables
+### 2. Build and start the cluster
 
-| Variable | Where | Default | Meaning |
-| --- | --- | --- | --- |
-| `NEXT_PUBLIC_NODE_URLS` | Frontend (`.env.example` provided) | `http://localhost:8081,http://localhost:8082,http://localhost:8083` | Node base URLs, in node-id order (1, 2, 3). Next.js inlines it at build time, so set it before `npm run build`. |
-| `NEXT_PUBLIC_NODE_URLS` | `npm run test:smoke` | Same local URLs | Node URLs used by the smoke test. |
-
-The backend has no environment variables; it uses Java system properties. No
-secrets exist.
-
-## Running RaftX locally
-
-Run these commands from the project root.
-
-### Backend: three nodes
-
-```bash
-bash scripts/start-cluster.sh   # builds the jar if missing, starts nodes 1-3, waits for /status
-bash scripts/stop-cluster.sh    # stops them; data/ and logs/ are kept
+``` bash
+cd backend
+mvn -B package -DskipTests
+cd ..
+bash scripts/start-cluster.sh
 ```
 
-Logs go to `logs/node-<id>.log`. Data goes to `data/node-<id>/` and is reused
-on restart.
+This starts three backend nodes.
 
-### Multi-node startup by hand
+| Node   | Address               |
+|--------|-----------------------|
+| Node 1 | http://localhost:8081 |
+| Node 2 | http://localhost:8082 |
+| Node 3 | http://localhost:8083 |
 
-Start each command in its own terminal. The data folder defaults to `data/node-<id>`.
+### 3. Start the dashboard
 
-```bash
-java -jar backend/target/raftdb-0.1.0.jar --node.id=1 --node.port=8081 --node.peers=1@localhost:8081,2@localhost:8082,3@localhost:8083
-java -jar backend/target/raftdb-0.1.0.jar --node.id=2 --node.port=8082 --node.peers=1@localhost:8081,2@localhost:8082,3@localhost:8083
-java -jar backend/target/raftdb-0.1.0.jar --node.id=3 --node.port=8083 --node.peers=1@localhost:8081,2@localhost:8082,3@localhost:8083
-```
+Open a separate terminal:
 
-One node becomes leader in about a second. To reset the cluster to empty, stop
-it and delete `data/`.
-
-Settings (shown with defaults):
-
-| Property | Default | Meaning |
-| --- | --- | --- |
-| `node.id` | `1` | Id used in `node.peers` |
-| `node.port` | `8081` | HTTP port |
-| `node.peers` | `1@localhost:8081,2@localhost:8082,3@localhost:8083` | All nodes, including this one |
-| `node.data-dir` | `data/node-<id>` | Data folder |
-| `node.raft.heartbeat-ms` | `150` | Heartbeat interval |
-| `node.raft.election-timeout-min-ms` | `500` | Lower election timeout bound |
-| `node.raft.election-timeout-max-ms` | `800` | Upper election timeout bound; also the leader majority-contact window |
-| `node.raft.rpc-timeout-ms` | `300` | Timeout for node-to-node HTTP calls |
-| `node.raft.write-timeout-ms` | `3000` | Write wait for commit; consistent read wait for majority confirmation |
-| `node.raft.snapshot-interval` | `100` | Applied entries before a snapshot and log trim |
-
-The default timings are tuned for a quiet machine. If the host pauses for long
-periods (slow shared laptop, heavy load), raise `election-timeout-min-ms`,
-`election-timeout-max-ms` and `rpc-timeout-ms` together, as `scripts/verify-cluster.mjs`
-allows with `RAFT_EXTRA_ARGS`.
-
-### Frontend: RaftX Console
-
-```bash
+``` bash
 cd frontend
-npm run dev            # http://127.0.0.1:3000 (development)
-npm run build && npm run start   # production build on the same address
+npm install
+npm run dev
 ```
 
-Start the nodes first. CORS allows any `localhost` or `127.0.0.1` port, so no
-proxy is needed. A node that does not reply is shown as unreachable while the
-other nodes stay visible.
+Open **http://127.0.0.1:3000**
 
-Quick API check with `curl`:
+To stop the backend cluster:
 
-```bash
+``` bash
+bash scripts/stop-cluster.sh
+```
+
+Node data and logs are retained across restarts.
+
+## API Examples
+
+### Check node status
+
+``` bash
 curl http://localhost:8081/status
-curl -X PUT http://localhost:8081/kv/name -H 'Content-Type: application/json' -d '{"value":"raft"}'
+```
+
+### Write a key
+
+``` bash
+curl -X PUT http://localhost:8081/kv/name \
+  -H 'Content-Type: application/json' \
+  -d '{"value":"RaftX"}'
+```
+
+### Read from another node consistently
+
+``` bash
 curl "http://localhost:8082/kv/name?consistent=true"
+```
+
+### Read local state
+
+``` bash
+curl http://localhost:8082/kv/name
+```
+
+Local follower reads may be stale; use `consistent=true` when
+linearizable reads are required.
+
+### Delete a key
+
+``` bash
 curl -X DELETE http://localhost:8083/kv/name
 ```
 
-### Docker
+Writes and consistent reads sent to followers are forwarded to the
+leader when possible.
 
-No Dockerfile or Docker Compose file exists. Docker is not supported in this
-version; use the scripts or the Java commands above.
+## Testing & Verification
 
-## API documentation
+### Backend tests
 
-Full contract: `docs/frontend/API_CONTRACT.md`.
+``` bash
+cd backend
+mvn -B test
+```
 
-| Method | Path | Description |
-| --- | --- | --- |
-| `GET` | `/status` | Node state: `nodeId`, `host`, `port`, `dataDir`, `role`, `currentTerm`, `votedFor`, `leaderId`, `lastLogIndex`, `commitIndex`, `snapshotIndex`, `lastHeartbeatTime`, `uptimeMs`, and `peers[]` (`id`, `address`, `matchIndex`, `nextIndex`). `matchIndex` and `nextIndex` are `-1` on nodes that are not the leader. |
-| `PUT` | `/kv/{key}` with `{"value":"..."}` | Append the write, wait for commit and apply. Reply: HTTP 200 `{"index":N,"term":T}`. |
-| `GET` | `/kv/{key}` | Read local state: HTTP 200 `{"key":...,"value":...}` or HTTP 404 `{"error":"Key not found","key":...}`. Add `?consistent=true` for a linearizable read. |
-| `DELETE` | `/kv/{key}` | Append a delete, wait for commit and apply. Reply: HTTP 200 `{"index":N,"term":T}`. Deleting a missing key still commits an entry. |
+The project documentation reports **146 backend tests**, covering
+storage, Raft RPCs, election, replication, recovery and invalid
+requests.
 
-Errors: `400` for a blank key, missing `value`, malformed JSON or bad
-parameters; `404` for a missing key; `503` for no known leader, failed forward,
-write or read timeout, or interruption (the body usually has `error` and
-`leaderId`); `500` for an unexpected server failure. A network failure or
-timeout gives no HTTP reply.
+### Frontend checks
 
-**Write timeout:** a `503` "Write timed out before commit" does not prove the
-entry was not committed. A retry can add a second log entry. The backend has no
-idempotency key, so the console never retries writes automatically.
-
-`POST /raft/request-vote`, `/raft/append-entries` and `/raft/install-snapshot`
-are internal node-to-node endpoints. The console never calls them.
-
-## Testing
-
-```bash
-cd backend && mvn -B test           # compile and run unit + integration tests
-
+``` bash
 cd frontend
-npm run typecheck                   # TypeScript, strict
-npm run lint                        # ESLint
-npm run build                       # production build
-npm run test:smoke                  # API smoke test; start the cluster first
+npm run typecheck
+npm run lint
+npm run build
+```
 
-# Real 3-process cluster check with a small load test (starts and stops the nodes).
-# Needs the jar: cd backend && mvn -B package -DskipTests
+### API smoke tests
+
+Start the cluster first, then:
+
+``` bash
+cd frontend
+npm run test:smoke
+```
+
+The documented smoke suite covers 10 HTTP checks, including election,
+follower forwarding, consistent reads, deletion and invalid requests.
+
+### Cluster verification
+
+After building the backend JAR, run from the repository root:
+
+``` bash
 node scripts/verify-cluster.mjs
 ```
 
-- Backend tests (146) cover storage, RPC, the Raft log with compaction, the
-  state machine, `RaftNode`, the KV controller and three real-node clusters.
-  `ClusterIntegrationTest` starts three Spring Boot nodes on free ports and
-  tests election, forwarding, consistent reads, leader failure and recovery,
-  restart from disk, snapshots, quorum loss and recovery, concurrent writes and
-  invalid requests.
-- `npm run test:smoke` runs 10 real HTTP checks: `/status` shape on every node,
-  one leader (it polls while an election finishes), `PUT` via a follower, a
-  consistent read via another node, local reads on all nodes, a malformed `PUT`
-  (400), `DELETE`, and a 404 after the delete. Reads are polled so small
-  replication delays do not cause false failures.
-- `scripts/verify-cluster.mjs` starts three `java -jar` nodes on ports
-  8081-8083 with fresh data, runs key-value writes, replication, leader
-  failure, recovery, quorum loss, invalid requests, 200 concurrent writes at
-  20 at a time and 100 concurrent reads, then stops the nodes. It needs the
-  built jar.
-- The console has no unit test runner. Its pages and flows were checked with
-  browser automation against a live 3-node cluster (online, partial and offline
-  states, validation, themes, keyboard use, layouts).
-- Full recorded results, including the load test numbers and the limits of the
-  environment, are in `docs/RAFTX_VERIFICATION_REPORT.md`.
+The verification script is documented to exercise:
 
-## Project layout
+- Three-process cluster startup
+- Leader failure and recovery
+- Quorum loss
+- Replication and invalid requests
+- Concurrent writes and reads
 
-```
-backend/src/main/java/com/raftdb/   raft, rpc, storage, kv, status, config
-backend/src/test/java/com/raftdb/   unit and integration tests
-frontend/
-  src/app/                          routes /, /nodes, /kv, /consensus, error, not-found
-  src/features/                     cluster, nodes, kv, consensus modules
-  src/components/layout/            app shell, sidebar, mobile nav, top bar
-  src/components/shared/            role badge, last-update chip
-  src/components/ui/                shadcn/ui components
-  src/lib/, src/schemas/, src/types/ API clients, Zod schemas, contract types
-  scripts/api-smoke.mjs             API smoke test
-scripts/start-cluster.sh, stop-cluster.sh, verify-cluster.mjs
-docs/frontend/                      API contract, backend analysis, feature matrix, design docs
-docs/RAFTX_VERIFICATION_REPORT.md   recorded verification results and limits
-data/, logs/                        runtime files (not committed)
-ARCHITECTURE.md, DEVELOPMENT_PLAN.md, TASKS.md, PROGRESS.md
+**Recorded results and environment-specific limitations:** [Verification
+report](docs/RAFTX_VERIFICATION_REPORT.md).
+
+The counts above come from project documentation, not a fresh test run
+for this README.
+
+## Project Structure
+
+``` text
+RaftX/
+├── backend/
+│   └── src/
+│       ├── main/java/com/raftdb/
+│       └── test/java/com/raftdb/
+├── frontend/
+│   ├── src/app/          # Dashboard routes
+│   ├── src/features/     # Feature modules
+│   ├── src/components/   # UI and layout
+│   ├── src/lib/          # API clients
+│   └── scripts/          # API smoke tests
+├── scripts/              # Cluster startup and verification
+├── docs/                 # Contracts, design and verification
+├── ARCHITECTURE.md
+└── README.md
 ```
 
-## Data and restarts
+## Current Limitations
 
-Each node stores `meta.properties` (term, vote, commit index), `log.jsonl`
-(one entry per line, starting after the snapshot), `snapshot.json` (last
-included index and term, plus the key-value state) and `state.json` (a state
-cache). Whole files are written to a temp file, forced to disk and moved into
-place; new log lines are appended and forced to disk. A snapshot is saved
-before the log is trimmed. On restart a node loads the snapshot, replays the
-committed log, reloads term and vote, starts as follower and catches up.
+- Fixed three-node configuration; no dynamic membership.
+- Local development only; no authentication, TLS or Docker support.
+- No key listing, prefix search or bulk operations.
+- No automatic write retries or idempotency keys.
+- Snapshots are transferred as a single JSON message.
+- No frontend unit or end-to-end test suite is documented.
+- Short default timeouts may cause instability under heavy host load.
 
-## Known limitations
+## Future Improvements
 
-- Local `GET` can be slightly old on a follower. Use `?consistent=true` for a
-  linearizable read.
-- Snapshots travel as one JSON file and one RPC message, so
-  `node.raft.rpc-timeout-ms` limits practical state size; raise it for large states.
-- Membership is fixed in `node.peers` at startup. There is no TLS or
-  authentication; the cluster is for local use and learning.
-- Writes have no idempotency key. A timed-out write may commit later, and a
-  retry may create a second entry.
-- No key listing or log entry API.
-- Console: node URLs are fixed at build time; heartbeat age assumes close
-  browser and node clocks; keys are entered by hand; KV history lives in the
-  tab only; no frontend unit or end-to-end tests; the topology shows no edges
-  when there is no single reported leader.
-- Timing: the defaults (150 ms heartbeat, 500-800 ms election timeout, 300 ms
-  RPC timeout) are short. On a slow or heavily loaded host, leaders can still
-  step down and concurrent writes can get 503. Raise the timeouts together for
-  such machines (see `RAFT_EXTRA_ARGS` in `scripts/verify-cluster.mjs`).
-- `state.json` is rewritten and forced to disk on every applied entry, so each
-  apply costs time in proportion to the number of keys. It is a cache only;
-  startup rebuilds state from `snapshot.json` and the log.
-- The internal `/raft/*` endpoints have no authentication and CORS allows any
-  localhost origin. Any local process or web page on that origin can call them.
-  Use the cluster on trusted machines only.
+- Docker and Docker Compose deployment
+- Cluster metrics and historical charts
+- Dynamic node management
+- Authentication and TLS
+- Write idempotency
+- Key listing, TTL and bulk operations
+- WebSocket or server-sent event updates
+
+These are planned ideas, not implemented features.
 
 ## Documentation
 
-| Document | Content |
-| --- | --- |
-| `docs/RAFTX_VERIFICATION_REPORT.md` | Full verification report: results, fixes, limits |
-| `ARCHITECTURE.md` | Backend design, Raft roles, storage, RPC |
-| `docs/frontend/API_CONTRACT.md` | Exact request and response contract |
-| `docs/frontend/FEATURE_MATRIX.md` | Supported, internal-only and missing features |
-| `docs/frontend/DESIGN_SYSTEM.md` | Colors, type, spacing, component and motion rules |
-| `docs/frontend/COMPONENT_ARCHITECTURE.md` | Pages, data flow, error strategy |
-| `docs/frontend/BACKEND_ANALYSIS.md`, `IMPLEMENTATION_PLAN.md`, `FRONTEND_PLAN.md` | Backend analysis, phased plan, early plan (historical) |
-| `DEVELOPMENT_PLAN.md`, `TASKS.md`, `PROGRESS.md` | Plan, checklist, recorded results |
-#   R a f t X  
- 
+- [Backend architecture](ARCHITECTURE.md)
+- [API contract](docs/frontend/API_CONTRACT.md)
+- [Feature matrix](docs/frontend/FEATURE_MATRIX.md)
+- [Frontend design system](docs/frontend/DESIGN_SYSTEM.md)
+- [Verification report](docs/RAFTX_VERIFICATION_REPORT.md)
+
+------------------------------------------------------------------------
+
+**RaftX** — Explore how distributed systems agree, replicate and
+recover.
