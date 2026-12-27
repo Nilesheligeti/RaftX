@@ -1,4 +1,4 @@
-[RaftX_README (2).md](https://github.com/user-attachments/files/36892690/RaftX_README.2.md)
+(https://github.com/user-attachments/files/36892690/RaftX_README.2.md)
 # RaftX
 
 ### Distributed Key-Value Store & Raft Consensus Dashboard
