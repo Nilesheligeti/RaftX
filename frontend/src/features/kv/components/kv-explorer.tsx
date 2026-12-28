@@ -4,6 +4,7 @@ import { useRef, useState } from 'react'
 import { toast } from 'sonner'
 import {
   Eye,
+  Info,
   Loader2,
   RotateCcw,
   Save,
@@ -26,7 +27,12 @@ import {
 import { NODE_CONFIGS } from '@/config/env'
 import { useClusterStatus } from '@/features/cluster/hooks/use-cluster-status'
 import type { KvMethod } from '@/lib/api/kv'
-import { kvFormSchema, type KvFormValues } from '@/schemas/kv'
+import {
+  kvFormSchema,
+  MAX_KEY_LENGTH,
+  MAX_VALUE_LENGTH,
+  type KvFormValues,
+} from '@/schemas/kv'
 import { useKvRequest, type KvOperation } from '../hooks/use-kv-request'
 import {
   interpretOutcome,
@@ -183,6 +189,21 @@ export function KvExplorer() {
         description="Read, write and delete string keys through the real /kv endpoints on a selected node. The backend has no list or scan API, so keys are entered by hand."
       />
 
+      <div className="flex items-start gap-3 rounded-xl border border-border/80 bg-muted/20 px-4 py-3">
+        <Info
+          className="mt-0.5 size-4 shrink-0 text-muted-foreground"
+          aria-hidden="true"
+        />
+        <div className="min-w-0">
+          <p className="text-[13px] font-medium text-foreground">Public demo data</p>
+          <p className="mt-0.5 text-xs leading-relaxed text-muted-foreground">
+            Anyone with the link can read, write and delete keys, within the
+            rate limit. Do not store personal or sensitive data. A free backend
+            may sleep and reset its ephemeral disk.
+          </p>
+        </div>
+      </div>
+
       <div className="grid gap-5 lg:grid-cols-5">
         <Card className="gap-0 border-border/80 bg-card py-0 shadow-none lg:col-span-3">
           <CardHeader className="px-5 pt-5 pb-0">
@@ -310,6 +331,7 @@ export function KvExplorer() {
                   placeholder="for example name"
                   autoComplete="off"
                   spellCheck={false}
+                  maxLength={MAX_KEY_LENGTH}
                   className="font-mono"
                   disabled={pending}
                   aria-invalid={keyError !== null}
@@ -322,7 +344,8 @@ export function KvExplorer() {
                 ) : (
                   <p id="kv-key-help" className="text-[11px] text-muted-foreground">
                     Sent URL-encoded in the path /kv/{'{key}'}. Keys cannot be
-                    blank or contain &quot;/&quot;.
+                    blank, contain &quot;/&quot;, or exceed {MAX_KEY_LENGTH}{' '}
+                    characters.
                   </p>
                 )}
               </div>
@@ -334,6 +357,7 @@ export function KvExplorer() {
                   value={value}
                   onChange={(event) => setValue(event.target.value)}
                   rows={4}
+                  maxLength={MAX_VALUE_LENGTH}
                   placeholder="Value stored as a JSON string. An empty string is allowed."
                   spellCheck={false}
                   disabled={pending}
@@ -341,8 +365,9 @@ export function KvExplorer() {
                   className="scrollbar-thin w-full min-w-0 rounded-md border border-input bg-transparent px-3 py-2 font-mono text-sm shadow-xs transition-[color,box-shadow] outline-none placeholder:font-sans placeholder:text-muted-foreground focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50 disabled:cursor-not-allowed disabled:opacity-50 dark:bg-input/30"
                 />
                 <p id="kv-value-help" className="text-[11px] text-muted-foreground">
-                  The backend stores string values only. Value is used by Save
-                  (PUT) and ignored by reads and delete.
+                  The backend stores string values only, up to{' '}
+                  {MAX_VALUE_LENGTH} characters. Value is used by Save (PUT) and
+                  ignored by reads and delete.
                 </p>
               </div>
 

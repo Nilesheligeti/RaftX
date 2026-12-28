@@ -2,10 +2,19 @@
 backend/target/
 frontend/node_modules/
 frontend/dist/
+frontend/.next/
+gateway/classes/
 
 # Node data files and runtime cluster logs
 logs/
 data/
+logs-container/
+data-container/
+
+# Local environment files (never commit secrets)
+.env
+.env.local
+.env.*.local
 
 # IDE folders
 .idea/

@@ -104,7 +104,7 @@ export function ClusterSummary({ cluster }: { cluster: ClusterView }) {
       tone: 'danger',
       icon: WifiOff,
       title: 'No nodes responded',
-      text: 'None of the configured nodes returned a status reply. Check that the cluster is running and that the node URLs are correct.',
+      text: 'None of the configured nodes returned a status reply. If this is the hosted demo, the free backend may be waking up (30–60 seconds). Otherwise check that the cluster is running and that the node URLs are correct.',
     })
   } else if (!allPending && cluster.reachableCount > 0 && cluster.leaders.length === 0) {
     const candidates = statuses.filter((status) => status.role === 'CANDIDATE')

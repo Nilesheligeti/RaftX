@@ -25,6 +25,15 @@ export function ClusterOverview() {
         }
       />
 
+      <div className="rounded-xl border border-border/80 bg-muted/20 px-4 py-3 text-xs leading-relaxed text-muted-foreground">
+        <span className="font-medium text-foreground">How this demo works:</span>{' '}
+        three Spring Boot nodes run the real Raft algorithm and exchange
+        RequestVote, AppendEntries and InstallSnapshot RPCs. This page shows
+        only live replies from their public{' '}
+        <code className="font-mono text-foreground/80">/status</code>{' '}
+        endpoints, polled every second. No values are simulated.
+      </div>
+
       <ClusterSummary cluster={cluster} />
 
       <section aria-label="Nodes" className="space-y-3">

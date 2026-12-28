@@ -1,0 +1,16 @@
+# Render Blueprint for the free single-container RaftX backend.
+# The container runs three RaftDB nodes on internal ports and the public
+# gateway on Render's $PORT. Render injects PORT automatically.
+services:
+  - type: web
+    name: raftx-backend
+    runtime: docker
+    plan: free
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
+    healthCheckPath: /healthz
+    envVars:
+      - key: CORS_ALLOWED_ORIGINS
+        value: https://raft-x.vercel.app,http://localhost:*,http://127.0.0.1:*
+      - key: RAFTX_RATE_LIMIT_PER_10S
+        value: "240"

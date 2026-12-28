@@ -20,8 +20,9 @@ export class NodeStatusError extends Error {
 }
 
 /**
- * Status requests use a short timeout (900 ms) so a dead node is shown
- * quickly. Non-2xx replies throw so the service can map them to a clear error.
+ * Status requests use a bounded timeout (2.5 s) so a dead node is shown
+ * quickly without dropping slow public HTTPS replies. Non-2xx replies throw so
+ * the service can map them to a clear error.
  */
 export const statusClient = axios.create({
   timeout: STATUS_TIMEOUT_MS,

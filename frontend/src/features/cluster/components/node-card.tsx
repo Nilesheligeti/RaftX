@@ -163,7 +163,9 @@ function UnreachableNodeError({ error }: { error: string | null }) {
         {error ?? 'The node did not answer.'}
       </p>
       <p className="mt-3 text-[11px] leading-relaxed text-muted-foreground/80">
-        Check that the node process is running and that the address in{' '}
+        The console keeps retrying every second. On the hosted demo the free
+        backend may be waking up; otherwise check that the node process is
+        running and that the address in{' '}
         <code className="font-mono text-foreground/80">
           NEXT_PUBLIC_NODE_URLS
         </code>{' '}

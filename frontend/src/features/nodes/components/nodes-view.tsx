@@ -75,7 +75,8 @@ export function NodesView() {
             <div>
               <p className="text-[13px] font-medium">No nodes responded</p>
               <p className="mt-0.5 text-xs leading-relaxed text-muted-foreground">
-                None of the configured nodes returned a status reply. Check that
+                None of the configured nodes returned a status reply. The free
+                backend may be waking up (30–60 seconds); otherwise check that
                 the cluster is running and that NEXT_PUBLIC_NODE_URLS is
                 correct.
               </p>

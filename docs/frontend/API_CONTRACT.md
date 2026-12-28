@@ -12,13 +12,23 @@ JSON unless noted.
 
 - Each node is reachable on its own base URL, by default
   `http://localhost:8081`, `http://localhost:8082`, `http://localhost:8083`.
+  In the single-container deployment the browser uses the public gateway:
+  `https://<backend>/nodes/1`, `https://<backend>/nodes/2`, `https://<backend>/nodes/3`.
 - "Any node" means the endpoints can be called on a leader or a follower.
   The KV endpoints forward where needed. Internal `/raft/*` endpoints are for
   nodes, not for the frontend.
 - Request bodies must be valid JSON with `Content-Type: application/json`.
-- CORS: `WebConfig` allows origin patterns `http://localhost:*` and
-  `http://127.0.0.1:*` on every path, for methods GET, POST, PUT, DELETE,
-  OPTIONS, with any headers. Preflight `OPTIONS` requests are handled by Spring.
+- CORS: `WebConfig` allows origin patterns from
+  `raftx.cors.allowed-origin-patterns` / `CORS_ALLOWED_ORIGINS` (default
+  `http://localhost:*`, `http://127.0.0.1:*`, `https://raft-x.vercel.app`) on
+  every path, for methods GET, POST, PUT, DELETE, OPTIONS, with any headers.
+  Preflight `OPTIONS` requests are handled by Spring, or by the public gateway
+  when requests go through `/nodes/{id}/...`.
+- KV safety limits: keys are at most 256 characters, values at most 8192
+  characters. Limits are checked before anything is appended to the Raft log.
+- Public gateway limits: request bodies at most 65536 bytes by default and a
+  best-effort per-client limit of 240 requests per 10 seconds by default.
+  Internal `/raft/*` endpoints are not routed through the gateway.
 - Error reply bodies written by the controllers use the shape `{"error":"..."}`,
   sometimes with extra fields (`leaderId`, `key`). Errors raised earlier by
   Spring (malformed JSON, missing required field, validation, wrong method)
@@ -88,9 +98,19 @@ JSON unless noted.
 - **Error responses:** No controller-level errors. If the node is down the
   client gets a connection error/timeout. HTTP 500 can only come from an
   unexpected server error.
-- **Notes:** This is the only status/health endpoint. It is polled by the
-  console and used by the start script. `snapshotIndex` is part of the
-  frontend status schema and is shown on the Cluster, Nodes and Consensus pages.
+- **Notes:** Polled by the console and used by the start script. `snapshotIndex`
+  is part of the frontend status schema and is shown on the Cluster, Nodes and
+  Consensus pages.
+
+### 1.1a GET /health
+
+- **Purpose:** Lightweight liveness reply for container platforms and start
+  checks. It does not prove a Raft majority exists; use `GET /status` for real
+  node state.
+- **Success:** HTTP 200:
+  `{"status":"UP","service":"raftdb","nodeId":1,"role":"FOLLOWER"}`.
+- **Gateway liveness:** In the single-container deployment `GET /healthz` on
+  the public gateway returns `{"status":"UP","service":"raftx-gateway"}`.
 
 ---
 
@@ -99,9 +119,9 @@ JSON unless noted.
 - **Purpose:** Commit a write that sets `key` to a string value.
 - **Method / path:** `PUT /kv/{key}`
 - **Auth:** None.
-- **Path parameter:** `key` — non-empty, non-blank string. URL-encoded in the path.
-  No length limit in code. A key containing `/` or a blank key is not supported
-  cleanly through this path.
+- **Path parameter:** `key` — non-empty, non-blank string, at most 256
+  characters, URL-encoded in the path. A key containing `/` or a blank key is
+  not supported cleanly through this path.
 - **Query parameters:** None.
 - **Request body:**
 
@@ -109,8 +129,9 @@ JSON unless noted.
 { "value": "raft" }
 ```
 
-  `value` must be present and must be a JSON string. An empty string is
-  accepted. `null` or a missing `value` is rejected with 400.
+  `value` must be present and must be a JSON string of at most 8192 characters.
+  An empty string is accepted. `null`, a missing `value`, or an oversized value
+  is rejected with 400.
 - **Success:** HTTP 200, reply from the leader after the entry is committed and
   applied to the state machine:
 
@@ -128,6 +149,8 @@ JSON unless noted.
 | Status | When | Body |
 | --- | --- | --- |
 | 400 | Blank key | `{"error":"Key must not be blank"}` |
+| 400 | Key longer than 256 characters | `{"error":"Key must be at most 256 characters"}` |
+| 400 | Value longer than 8192 characters | `{"error":"Value must be at most 8192 characters"}` |
 | 400 | Body missing, `value` null, malformed JSON (Spring) | Controller message `{"error":"PUT needs a JSON body with a value"}` or Spring default error JSON |
 | 503 | Not leader and no leader known, or known leader is self or not in `node.peers` | `{"error":"This node is not the leader and no leader is known yet","leaderId":-1}` or leader-not-in-peers message |
 | 503 | Write timeout before commit | `{"error":"Write timed out before commit","leaderId":<id or -1>}` |
@@ -149,8 +172,8 @@ JSON unless noted.
   - **Linearizable read** (`?consistent=true`): ReadIndex through the leader.
 - **Method / path:** `GET /kv/{key}`
 - **Auth:** None.
-- **Path parameter:** `key` — any non-null path segment. The controller does not
-  validate blank keys for GET.
+- **Path parameter:** `key` — non-blank string, at most 256 characters. The
+  controller validates GET keys the same way as writes.
 - **Query parameter:** `consistent` — boolean, default `false`. Spring accepts
   `true`/`false` (case-insensitive); other values give 400 from Spring type
   conversion. Any other query parameter is ignored.
@@ -172,6 +195,7 @@ JSON unless noted.
 
 | Status | When | Body |
 | --- | --- | --- |
+| 400 | Blank key or key longer than 256 characters | `{"error":"Key must not be blank"}` or `{"error":"Key must be at most 256 characters"}` |
 | 400 | Non-boolean `consistent` value (Spring) | Spring default error JSON |
 | 404 | Key absent | `{"error":"Key not found","key":"<key>"}` (from local read or leader; follower passes the leader's 404 body through as a JSON string) |
 | 503 | Consistent read: not leader and no known leader, or known leader is self or not in `node.peers` | `{"error":"This node is not the leader and no leader is known yet","leaderId":-1}` or leader-not-in-peers message |
@@ -195,7 +219,7 @@ JSON unless noted.
 - **Purpose:** Commit a write that removes `key`.
 - **Method / path:** `DELETE /kv/{key}`
 - **Auth:** None.
-- **Path parameter:** `key` — non-empty, non-blank.
+- **Path parameter:** `key` — non-empty, non-blank, at most 256 characters.
 - **Request body:** None (ignored if sent).
 - **Success:** HTTP 200, after commit and apply:
 
@@ -366,6 +390,13 @@ Common behavior:
     RPC fields, record validation failures, bad `consistent` boolean.
 - `404 Not Found`: only for `GET /kv/{key}` when the key is absent.
   Body `{"error":"Key not found","key":"..."}`.
+- Gateway-only errors (through `/nodes/{id}/...`): `403` for a disallowed
+  `Origin`, a non-public path such as `/raft/*`, or a KV key that is not a
+  single safe path segment (extra slashes, dot segments, encoded slashes);
+  `405` for unsupported methods; `413` for a request body over 65536 bytes;
+  `429` when the per-client rate limit is exceeded; `503` with
+  `{"error":"Node <id> is starting or unavailable","nodeId":<id>}` while a node
+  process is still starting or down.
 - `405 Method Not Allowed`: for example `GET /raft/request-vote`.
 - `500 Internal Server Error`: unexpected failures in KV; body
   `{"error":"Write failed: ..."}` or `{"error":"Read failed: ..."}`.
@@ -386,8 +417,9 @@ Common behavior:
   contents, or view log entries.
 - No endpoint to trigger a snapshot, force an election, start/stop/restart a
   node, add/remove a node, or reset data.
-- No `/health`, `/metrics`, `/actuator`, `/api`, versioned route, OpenAPI file,
-  WebSocket or SSE stream.
+- No `/metrics`, `/actuator`, `/api`, versioned route, OpenAPI file,
+  WebSocket or SSE stream. `GET /health` is only a liveness check; the public
+  gateway exposes `GET /healthz`.
 - No user, login, token or role endpoints.
 - No endpoint to configure timings at runtime. All configuration is read at
   node startup.

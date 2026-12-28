@@ -37,6 +37,10 @@ import java.util.concurrent.ExecutionException;
 @RequestMapping("/kv")
 public class KvController {
 
+    /** Public demo safety limits. They protect the cluster from huge log entries. */
+    static final int MAX_KEY_LENGTH = 256;
+    static final int MAX_VALUE_LENGTH = 8192;
+
     private final RaftNode node;
     private final StateMachine stateMachine;
     private final NodeProperties properties;
@@ -51,19 +55,24 @@ public class KvController {
 
     @PutMapping("/{key}")
     public ResponseEntity<?> put(@PathVariable("key") String key, @RequestBody PutRequest request) {
-        if (key == null || key.isBlank()) {
-            return badRequest("Key must not be blank");
+        String keyProblem = keyProblem(key);
+        if (keyProblem != null) {
+            return badRequest(keyProblem);
         }
         if (request == null || request.value() == null) {
             return badRequest("PUT needs a JSON body with a value");
+        }
+        if (request.value().length() > MAX_VALUE_LENGTH) {
+            return badRequest("Value must be at most " + MAX_VALUE_LENGTH + " characters");
         }
         return write(Command.put(key, request.value()));
     }
 
     @DeleteMapping("/{key}")
     public ResponseEntity<?> delete(@PathVariable("key") String key) {
-        if (key == null || key.isBlank()) {
-            return badRequest("Key must not be blank");
+        String keyProblem = keyProblem(key);
+        if (keyProblem != null) {
+            return badRequest(keyProblem);
         }
         return write(Command.delete(key));
     }
@@ -71,6 +80,10 @@ public class KvController {
     @GetMapping("/{key}")
     public ResponseEntity<?> get(@PathVariable("key") String key,
                                  @RequestParam(name = "consistent", defaultValue = "false") boolean consistent) {
+        String keyProblem = keyProblem(key);
+        if (keyProblem != null) {
+            return badRequest(keyProblem);
+        }
         if (consistent) {
             return consistentRead(key);
         }
@@ -202,6 +215,16 @@ public class KvController {
                     .body(Map.of("error", "Could not forward write to leader node " + leaderId,
                             "leaderId", leaderId));
         }
+    }
+
+    private static String keyProblem(String key) {
+        if (key == null || key.isBlank()) {
+            return "Key must not be blank";
+        }
+        if (key.length() > MAX_KEY_LENGTH) {
+            return "Key must be at most " + MAX_KEY_LENGTH + " characters";
+        }
+        return null;
     }
 
     private static ResponseEntity<?> badRequest(String message) {

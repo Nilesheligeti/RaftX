@@ -1,0 +1,9 @@
+.git
+.github
+frontend
+docs
+logs
+data
+backend/target
+gateway/classes
+*.log

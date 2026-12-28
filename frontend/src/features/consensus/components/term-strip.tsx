@@ -46,7 +46,7 @@ export function TermStrip({
       key: 'none',
       tone: 'danger',
       title: 'No nodes responded',
-      text: 'None of the configured nodes returned a status reply, so no consensus state can be read.',
+      text: 'None of the configured nodes returned a status reply, so no consensus state can be read. The free backend may be waking up; the console keeps retrying.',
     })
   }
   if (cluster.hasSplitLeaders) {

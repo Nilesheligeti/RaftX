@@ -91,8 +91,9 @@ export function NodeDetailSheet({
                 {node.error ?? 'The node did not answer.'}
               </p>
               <p className="mt-2 text-[11px] leading-relaxed text-muted-foreground">
-                Check that the node process is running and that the address in
-                NEXT_PUBLIC_NODE_URLS is correct.
+                The console keeps retrying. On the hosted demo the free backend
+                may be waking up; otherwise check that the node process is
+                running and that the address in NEXT_PUBLIC_NODE_URLS is correct.
               </p>
             </div>
           ) : (

@@ -162,6 +162,14 @@ class KvControllerTest {
         assertEquals(400, controller.put("name", null).getStatusCode().value());
         assertEquals(400, controller.put(" ", new PutRequest("x")).getStatusCode().value());
         assertEquals(400, controller.delete(" ").getStatusCode().value());
+
+        // Oversized keys and values are rejected before they touch the log.
+        String longKey = "k".repeat(KvController.MAX_KEY_LENGTH + 1);
+        String longValue = "v".repeat(KvController.MAX_VALUE_LENGTH + 1);
+        assertEquals(400, controller.put(longKey, new PutRequest("x")).getStatusCode().value());
+        assertEquals(400, controller.put("name", new PutRequest(longValue)).getStatusCode().value());
+        assertEquals(400, controller.get(longKey, false).getStatusCode().value());
+        assertEquals(400, controller.delete(longKey).getStatusCode().value());
         assertEquals(3, node.log().lastIndex());
     }
 

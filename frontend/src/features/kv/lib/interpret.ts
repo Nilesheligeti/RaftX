@@ -78,7 +78,7 @@ export function interpretOutcome(
     return {
       tone: 'danger',
       title: 'Node is unreachable',
-      detail: `The browser could not connect to Node ${nodeId}. Check that the process is running and that the address is correct. No value was returned.`,
+      detail: `The browser could not connect to Node ${nodeId}. The free backend may be waking up, or the address may be wrong. No value was returned.`,
       suggestedLeaderId: null,
       mayCommitLater: false,
     }
