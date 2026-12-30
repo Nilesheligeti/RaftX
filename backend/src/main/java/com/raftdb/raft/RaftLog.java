@@ -189,8 +189,12 @@ public class RaftLog {
      * - An entry that already exists with a different term removes it and every later entry.
      * - Entries past the end of the log are appended.
      * A conflict at or below committedIndex is a bug: committed entries never change.
+     *
+     * @return number of entries actually appended (duplicates and snapshot-covered
+     *         entries are not counted)
      */
-    public synchronized void mergeFromLeader(List<LogEntry> newEntries, long committedIndex) {
+    public synchronized int mergeFromLeader(List<LogEntry> newEntries, long committedIndex) {
+        int appended = 0;
         for (LogEntry entry : newEntries) {
             if (entry.index() <= snapshotIndex) {
                 continue;
@@ -206,7 +210,9 @@ public class RaftLog {
                 truncateFrom(entry.index());
             }
             append(entry);
+            appended++;
         }
+        return appended;
     }
 
     /** All entries with index fromIndex or higher, in order. */

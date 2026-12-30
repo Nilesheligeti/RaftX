@@ -194,10 +194,21 @@ class RaftLogTest {
         RaftLog log = new RaftLog(3, 1,
                 List.of(entry(1, 1), entry(2, 1), entry(3, 1), entry(4, 2)), store());
 
-        log.mergeFromLeader(List.of(entry(2, 1), entry(3, 1), entry(4, 2)), 3);
+        int appended = log.mergeFromLeader(List.of(entry(2, 1), entry(3, 1), entry(4, 2)), 3);
 
+        assertEquals(0, appended);
         assertEquals(List.of(entry(4, 2)), log.all());
         assertEquals(4, log.lastIndex());
+    }
+
+    @Test
+    void mergeFromLeaderCountsOnlyNewlyAppendedEntries() {
+        RaftLog log = newLog(List.of(entry(1, 1)));
+
+        int appended = log.mergeFromLeader(List.of(entry(1, 1), entry(2, 1), entry(3, 1)), 1);
+
+        assertEquals(2, appended);
+        assertEquals(List.of(entry(1, 1), entry(2, 1), entry(3, 1)), log.all());
     }
 
     @Test

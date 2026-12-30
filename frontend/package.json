@@ -8,7 +8,8 @@
     "start": "next start --hostname 127.0.0.1 --port 3000",
     "lint": "eslint .",
     "typecheck": "tsc --noEmit",
-    "test:smoke": "node scripts/api-smoke.mjs"
+    "test:smoke": "node scripts/api-smoke.mjs",
+    "test:benchmark": "node scripts/benchmark-regression.mjs"
   },
   "dependencies": {
     "@tanstack/react-query": "5.108.10",

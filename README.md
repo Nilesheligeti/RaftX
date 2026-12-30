@@ -12,15 +12,12 @@ node's `/status` reply or from an actual KV request.
 The product name in the UI is RaftX. The jar name, Java package (`com.raftdb`)
 and some backend docs still use RaftDB.
 
-## Live demo
+## Running RaftX
 
-| Part | URL | Notes |
-| --- | --- | --- |
-| Console (Vercel) | <https://raft-x.vercel.app/> | Existing Next.js deployment. It must be rebuilt with `NEXT_PUBLIC_NODE_URLS` pointing at the deployed backend; see [DEPLOYMENT.md](DEPLOYMENT.md). |
-| Backend (Render, free) | Deploy from this repo | `render.yaml` + `Dockerfile` run one free container with three internal nodes and a public gateway. The exact `https://<service>.onrender.com` URL is created by your Render account. A live cloud deployment was **not** performed from this workspace because it needs your Render and Vercel accounts. |
-
-The deployment guide with exact click-by-click steps, free-tier limits and
-troubleshooting is in [DEPLOYMENT.md](DEPLOYMENT.md). A production build without
+Run RaftX locally with the three-node cluster and the Next.js console; see
+[Quick start (local)](#quick-start-local). The optional single-container
+backend and self-hosted console deployment steps are in
+[DEPLOYMENT.md](DEPLOYMENT.md). A production build without
 `NEXT_PUBLIC_NODE_URLS` shows a "Backend not configured" banner instead of
 silently calling localhost.
 
@@ -49,21 +46,21 @@ flowchart LR
     N3 --> D
 ```
 
-### ₹0 public deployment (single container behind one HTTPS URL)
+### Single-container deployment (public gateway + self-hosted console)
 
 ```mermaid
 flowchart LR
-    B["Browser<br/>https://raft-x.vercel.app"]
-    V["Vercel Hobby<br/>Next.js static console"]
-    G["Render Free Web Service<br/>HTTPS + public gateway :$PORT"]
+    B["Browser"]
+    C["RaftX Console<br/>self-hosted Next.js"]
+    G["Public gateway<br/>HTTPS + :$PORT"]
     N1["Node 1 :8081<br/>(internal only)"]
     N2["Node 2 :8082<br/>(internal only)"]
     N3["Node 3 :8083<br/>(internal only)"]
 
-    B --> V
-    V -->|"HTTPS<br/>/nodes/1/status, /nodes/1/kv/*"| G
-    V -->|"HTTPS<br/>/nodes/2/..."| G
-    V -->|"HTTPS<br/>/nodes/3/..."| G
+    B --> C
+    C -->|"HTTPS<br/>/nodes/1/status, /nodes/1/kv/*"| G
+    C -->|"HTTPS<br/>/nodes/2/..."| G
+    C -->|"HTTPS<br/>/nodes/3/..."| G
     G -->|"/status, /kv/*"| N1
     G -->|"/status, /kv/*"| N2
     G -->|"/status, /kv/*"| N3
@@ -115,6 +112,18 @@ local development and direct node access remain safe.
   plain-language explanation. Includes public-demo notice and input limits.
 - `/consensus` **Consensus**: role/term cards, React Flow topology from the
   leader's peer list, commit/snapshot progress and vote table.
+- `/benchmark` **Benchmarks**: validated configuration (total requests,
+  concurrent clients, read/write ratio, benchmark duration, key size, value
+  size) with Start/Stop/Reset, live progress/status, and charts for throughput
+  over time, read/write latency, P50/P95/P99 latency, replication delay and
+  successful/failed requests. Workloads issue real `PUT /kv/{key}` writes and
+  linearizable `GET /kv/{key}?consistent=true` reads through the leader, with
+  isolated per-run keys, pre-seeded read keys, per-request timeouts and leader
+  rediscovery via `/status` after failures. Results report average/min/max and
+  P50/P95/P99 latency, success/error rates, timeout/cancelled/unattempted
+  counts, success-only throughput and matched leader-send/follower-sync
+  replication delays; unavailable values are shown as `—` or an explicit
+  no-data message instead of zero.
 - Global connection banner: detects an unconfigured production build and a
   sleeping/unreachable backend, explains the cold-start wait and offers Retry.
 - Polling every second, manual refresh, dark/light theme, responsive layout,
@@ -138,7 +147,7 @@ local development and direct node access remain safe.
 | UI | shadcn/ui (radix-ui), Lucide icons, Geist fonts, Sonner toasts |
 | Data fetching | TanStack Query, Axios, Zod |
 | Graph / motion | React Flow (Consensus page), Framer Motion |
-| Deployment | Vercel Hobby (frontend), Render Free Docker Web Service (backend), single JVM gateway |
+| Deployment | Docker single-container backend (Render-compatible) with public gateway; self-hosted Next.js console |
 | Quality | JUnit 5, Maven Surefire, ESLint, `tsc --noEmit`, API smoke script |
 
 Dependencies are pinned in `frontend/package.json` with a lockfile. No paid API,
@@ -155,7 +164,7 @@ frontend/                Next.js RaftX Console
 scripts/                 local cluster start/stop, verification and container launcher
 docs/                    API contract and project notes
 ARCHITECTURE.md          backend design details
-DEPLOYMENT.md            zero-cost deployment guide (Render + Vercel)
+DEPLOYMENT.md            single-container backend and self-hosted console deployment guide
 Dockerfile               multi-stage image: 3 nodes + gateway
 render.yaml              Render Blueprint (free plan, Docker runtime)
 ```
@@ -284,7 +293,7 @@ Spring Boot relaxed binding also allows environment variables such as
 | `node.raft.rpc-timeout-ms` | `300` | Timeout for node-to-node HTTP calls |
 | `node.raft.write-timeout-ms` | `3000` | Write wait for commit / read wait for majority |
 | `node.raft.snapshot-interval` | `100` | Applied entries before snapshot and log trim |
-| `raftx.cors.allowed-origin-patterns` | `http://localhost:*,http://127.0.0.1:*,https://raft-x.vercel.app` | CORS patterns; override with `CORS_ALLOWED_ORIGINS` |
+| `raftx.cors.allowed-origin-patterns` | `http://localhost:*,http://127.0.0.1:*` | CORS patterns; override with `CORS_ALLOWED_ORIGINS` |
 
 ### Container / gateway environment variables
 
@@ -293,7 +302,7 @@ All are optional; Render injects `PORT`. See `backend/.env.example`.
 | Variable | Default | Meaning |
 | --- | --- | --- |
 | `PORT` | `10000` (Render sets it) | Public gateway port |
-| `CORS_ALLOWED_ORIGINS` | localhost patterns + `https://raft-x.vercel.app` | Allowed browser origins (gateway and nodes) |
+| `CORS_ALLOWED_ORIGINS` | `http://localhost:*,http://127.0.0.1:*` | Allowed browser origins (gateway and nodes); add your self-hosted console origin here |
 | `RAFTX_NODE_PORTS` | `8081,8082,8083` | Internal node ports by node id |
 | `RAFTX_RATE_LIMIT_PER_10S` | `240` | Best-effort per-client request limit |
 | `RAFTX_MAX_BODY_BYTES` | `65536` | Maximum proxied request body size |
@@ -343,7 +352,7 @@ Only commands that were actually run are listed here (executed on 2026-12-28):
 | Gateway compile | `javac -d gateway/classes gateway/src/main/java/com/raftx/gateway/PublicGateway.java` | **PASS** |
 | Single-container launcher (local equivalent) | `sh scripts/start-container.sh` with built jar + gateway classes, temp data/log dirs, `PORT=8090` | **PASS** — 3 nodes + gateway started; nodes reachable within a few seconds on this laptop. |
 | API smoke through gateway | `NEXT_PUBLIC_NODE_URLS=http://localhost:8090/nodes/1,... npm run test:smoke` | **PASS** — 10/10 checks (status on 3 nodes, one leader, follower-forwarded write, consistent read, local reads, validation, delete). |
-| Gateway security/CORS/limits | Node script against gateway | **PASS** — `/healthz`, `/raft` blocked 403, 9 path-traversal/encoded-slash variants blocked 403, Vercel CORS GET + preflight 204, unknown origin 403, unknown route 404, oversized value 400, oversized body 413, POST 405; valid write, consistent read and delete through `/nodes/1..3` passed once a leader was elected. |
+| Gateway security/CORS/limits | Node script against gateway | **PASS** — `/healthz`, `/raft` blocked 403, 9 path-traversal/encoded-slash variants blocked 403, allowed-origin CORS GET + preflight 204, unknown origin 403, unknown route 404, oversized value 400, oversized body 413, POST 405; valid write, consistent read and delete through `/nodes/1..3` passed once a leader was elected. |
 | Gateway node-down and failover | Killed Node 3 (leader) process while stack ran | **PASS** — gateway returned 503 `{"error":"Node 3 is starting or unavailable","nodeId":3}` for Node 3 while `/healthz` stayed 200; Nodes 1–2 elected Node 2 at term 4 and PUT/consistent GET/DELETE through the gateway all succeeded. |
 | Gateway rate limit | 320 requests with test `X-Forwarded-For` | **PASS** — 240 allowed, 80 returned 429. |
 | Frontend typecheck | `cd frontend && npm run typecheck` | **PASS** |
@@ -352,7 +361,7 @@ Only commands that were actually run are listed here (executed on 2026-12-28):
 | Frontend production build without env | `npm run build` (no `NEXT_PUBLIC_NODE_URLS`) | **PASS** — build succeeds; browser shows "Backend not configured", no requests to localhost nodes. |
 | Browser UI check | Chromium via OpenCode browser against production build on `127.0.0.1:3000` + local container stack | **PASS** — Cluster showed 3/3 nodes, Node 3 leader, real term/log data, no console errors; KV form write on Node 1 (follower) forwarded and showed `Saved "browser-demo"` at log index 4, term 4; after stopping the stack the cold-start banner + Retry now appeared. |
 | Docker image build / run | Not executed | **Not run** — Docker was not installed in this environment. Dockerfile uses official Maven/JRE images and the same launcher that was tested locally. |
-| Live Render + Vercel deployment | Not executed | **Not run** — requires the owner's Render/Vercel accounts. See DEPLOYMENT.md. |
+| Live Render deployment | Not executed | **Not run** — requires the owner's Render account. See DEPLOYMENT.md. |
 
 To repeat the backend tests:
 
@@ -375,23 +384,28 @@ with Node when a jar is built; it starts fresh 3-process clusters and tests
 elections, failover, snapshots, quorum loss and concurrency. It was not rerun in
 this change set; the Maven integration suite covers the same core paths.
 
-## Deployment (₹0)
+## Deployment
 
 See [DEPLOYMENT.md](DEPLOYMENT.md) for the complete guide. Summary:
 
 1. Push this repository to GitHub (already at `Nilesheligeti/RaftX`).
-2. On Render, create a free web service from the repo using the included
-   `render.yaml` Blueprint (Docker runtime, free plan, health check `/healthz`).
-   Wait for the deploy and copy `https://<service>.onrender.com`.
-3. On Vercel, set `NEXT_PUBLIC_NODE_URLS` to the three gateway URLs:
-   `https://<service>.onrender.com/nodes/1,https://<service>.onrender.com/nodes/2,https://<service>.onrender.com/nodes/3`
-   and redeploy the existing project (env vars are inlined at build time).
-4. Check the live console: Cluster shows 3/3 nodes and one leader; `/kv` writes
-   go through the gateway; `/nodes/1/raft/append-entries` returns 403.
+2. On Render (or any Docker host), create a free web service from the repo using
+   the included `render.yaml` Blueprint (Docker runtime, free plan, health check
+   `/healthz`). Wait for the deploy and copy `https://<service>.onrender.com`.
+3. Build the Next.js console with `NEXT_PUBLIC_NODE_URLS` pointing at the three
+   gateway URLs:
+   `https://<service>.onrender.com/nodes/1,https://<service>.onrender.com/nodes/2,https://<service>.onrender.com/nodes/3`,
+   then host the console yourself (for example behind an HTTPS reverse proxy or
+   on any Node host). Env vars are inlined at build time, so rebuild after
+   changing them. Add the console's exact origin to `CORS_ALLOWED_ORIGINS` on
+   the backend.
+4. Check the console: Cluster shows 3/3 nodes and one leader; `/kv` writes go
+   through the gateway; `/nodes/1/raft/append-entries` returns 403.
 
 Why this shape:
 
-- **Vercel Hobby** hosts the existing Next.js frontend for ₹0.
+- **Self-hosted Next.js console** runs for free as a Node server or behind any
+  HTTPS reverse proxy, against the deployed backend gateway.
 - **Render Free Web Service** gives one public HTTPS container with 512 MB RAM
   and 0.1 CPU, spins down after 15 minutes idle (about a minute to wake), and has
   an ephemeral filesystem. Running three independent free services would exceed
@@ -424,10 +438,10 @@ This is a portfolio demo, not a production database:
   window keyed by `X-Forwarded-For`/peer address; it is not a distributed limiter
   and can be bypassed by spoofing headers. Backend key (256) and value (8192)
   limits and gateway body limits (65,536 bytes) are enforced server-side.
-- **No app-level TLS or auth:** TLS terminates at Render/Vercel; node-to-node
-  traffic stays on localhost inside the container. Direct local nodes have no
-  auth, and internal `/raft/*` endpoints are only safe because the gateway does
-  not route them.
+- **No app-level TLS or auth:** TLS terminates at the deployment host/reverse
+  proxy; node-to-node traffic stays on localhost inside the container. Direct
+  local nodes have no auth, and internal `/raft/*` endpoints are only safe
+  because the gateway does not route them.
 - **No key listing, metrics, log viewer, node controls or idempotency.**
 - The default 512 MB container runs three small JVMs with constrained heaps
   (`NODE_JAVA_OPTS`); memory is tight and Render may be slow on 0.1 CPU.

@@ -1,6 +1,8 @@
 package com.raftdb.status;
 
 import com.raftdb.config.NodeProperties;
+import com.raftdb.raft.RaftEvent;
+import com.raftdb.raft.RaftEventLog;
 import com.raftdb.raft.RaftState;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.RestController;
@@ -50,7 +52,9 @@ public class StatusController {
                 state.getSnapshotIndex(),
                 state.getLastHeartbeatTime(),
                 System.currentTimeMillis() - startedAt,
-                peers
+                peers,
+                state.getBootId(),
+                state.getEventLog().recent(RaftEventLog.RECENT_LIMIT)
         );
     }
 
@@ -68,7 +72,9 @@ public class StatusController {
             long snapshotIndex,
             long lastHeartbeatTime,
             long uptimeMs,
-            List<PeerInfo> peers
+            List<PeerInfo> peers,
+            String bootId,
+            List<RaftEvent> events
     ) {
     }
 

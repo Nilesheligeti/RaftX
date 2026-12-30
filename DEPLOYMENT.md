@@ -1,20 +1,20 @@
-# Deploying RaftX for ₹0
+# Deploying RaftX (single-container backend and self-hosted console)
 
-This guide connects the existing Next.js console on Vercel
-(<https://raft-x.vercel.app/>) to a real three-node RaftDB cluster running in one
-free Render Web Service container.
+This guide runs the three-node RaftDB cluster and the public gateway in one
+Docker container (for example on a free Render Web Service), and connects a
+self-hosted build of the Next.js RaftX Console to it.
 
 > **Current status:** the Dockerfile, Render Blueprint, gateway, CORS, health
-> endpoint and console changes are implemented and tested locally. The actual
-> Render and Vercel deployments have **not** been performed from this workspace
-> because they require the repository owner's accounts. Follow the steps below
-> once to make the public URL fully live.
+> endpoint and console changes are implemented and tested locally. An actual
+> Render deployment has **not** been performed from this workspace because it
+> requires the repository owner's account. Follow the steps below once to make
+> the public backend URL live.
 
 ## 1. Architecture and free-tier facts
 
 ```text
 Browser
-  └─ https://raft-x.vercel.app  (Vercel Hobby, Next.js static console)
+  └─ Self-hosted RaftX Console (Next.js, HTTPS)
         └─ HTTPS /nodes/1/status, /nodes/1/kv/{key}, ... (three base URLs)
               └─ Render Free Web Service (one Docker container, one public port $PORT)
                     ├─ PublicGateway  (CORS, rate limit, body limit, allowlist, /healthz)
@@ -43,7 +43,7 @@ Hosting facts checked against official documentation on 2026-12-28:
 | Platform | Free option | Relevant facts | Used here? |
 | --- | --- | --- | --- |
 | Render | Free Web Service | 750 instance hours per workspace per month, 0.1 CPU / 512 MB RAM, spins down after 15 minutes without traffic (about a minute to wake), ephemeral filesystem and no persistent disk on free, public HTTPS URL included. | **Yes** — backend container. |
-| Vercel | Hobby | Existing Next.js console hosting, HTTPS included. | **Yes** — frontend. |
+| Self-hosted console | Next.js production build on any HTTPS Node host | Built with `NEXT_PUBLIC_NODE_URLS` pointing at the backend gateway and served by you (`npm run start` or behind a reverse proxy). | **Yes** — frontend. |
 | Hugging Face Spaces | Docker/Gradio Spaces | Current docs require a paid PRO plan for Docker/Gradio Spaces even on free CPU Basic hardware; only Static Spaces are free. | No. |
 | Oracle Cloud | Always Free | Always Free-eligible compute/network resources, including Ampere A1 shapes within home-region limits; account/card verification is required. See the optional alternative in section 7. | Optional. |
 
@@ -52,7 +52,6 @@ Official references:
 - Render free plan: <https://render.com/docs/free>
 - Render web services and port binding: <https://render.com/docs/web-services>
 - Render Blueprint YAML: <https://render.com/docs/blueprint-spec>
-- Vercel environment variables: <https://vercel.com/docs/projects/environment-variables>
 - Oracle Always Free resources: <https://docs.oracle.com/en-us/iaas/Content/FreeTier/freetier_topic-Always_Free_Resources.htm>
 - Next.js environment variables: <https://nextjs.org/docs/app/guides/environment-variables>
 
@@ -68,7 +67,7 @@ Render can see `render.yaml`, `Dockerfile`, `gateway/` and
 ```bash
 git status
 git add .
-git commit -m "Add zero-cost deployment gateway and console improvements"
+git commit -m "Update RaftX deployment and console"
 git push origin main
 ```
 
@@ -109,13 +108,15 @@ If you prefer not to use the Blueprint:
 6. Health check path: `/healthz`.
 7. Add environment variables:
    - `CORS_ALLOWED_ORIGINS` =
-     `https://raft-x.vercel.app,http://localhost:*,http://127.0.0.1:*`
+     `http://localhost:*,http://127.0.0.1:*` plus your hosted console origin,
+     for example `https://console.example.com` (comma-separated, no spaces).
+     The browser is blocked by CORS until the console's exact origin is listed.
    - `RAFTX_RATE_LIMIT_PER_10S` = `240` (optional; this is the default)
 8. Click **Create Web Service**.
 
-Render injects `PORT` automatically. The gateway listens on `0.0.0.0:$PORT`;
-the three nodes bind inside the container to ports 8081, 8082 and 8083 and are
-not directly reachable from the internet.
+Render injects `PORT` automatically. The gateway listens on `0.0.0.0:$PORT`; the
+three nodes bind inside the container to ports 8081, 8082 and 8083 and are not
+directly reachable from the internet.
 
 ### First-deploy checks
 
@@ -140,9 +141,9 @@ curl -s -X DELETE https://<backend>/nodes/3/kv/deploy-check
 curl -i -X POST https://<backend>/nodes/1/raft/append-entries \
   -H 'Content-Type: application/json' -d '{}'
 
-# 5. CORS preflight for the Vercel origin (expect 204 + access-control-allow-origin)
+# 5. CORS preflight for an allowed local origin (expect 204 + access-control-allow-origin)
 curl -i -X OPTIONS https://<backend>/nodes/1/kv/deploy-check \
-  -H 'Origin: https://raft-x.vercel.app' \
+  -H 'Origin: http://localhost:3000' \
   -H 'Access-Control-Request-Method: PUT' \
   -H 'Access-Control-Request-Headers: content-type'
 
@@ -175,29 +176,20 @@ Notes:
   `-Xms8m -Xmx48m -XX:MaxMetaspaceSize=56m -XX:ReservedCodeCacheSize=20m -Xss512k -XX:+UseSerialGC -XX:TieredStopAtLevel=1`
   (or use the Oracle VM option in section 7 for more memory).
 
-## 4. Connect the Vercel frontend
+## 4. Connect the self-hosted frontend
 
-The existing Vercel project is at <https://raft-x.vercel.app/>. Next.js inlines
+The console is a standard Next.js app in `frontend/`. Next.js inlines
 `NEXT_PUBLIC_*` variables at **build time**, so changing the variable alone is
-not enough — you must trigger a new deployment.
+not enough — you must rebuild the console.
 
-1. Open the project in <https://vercel.com/dashboard>.
-2. Go to **Settings** → **Environment Variables**.
-3. Add a new variable:
-   - Key: `NEXT_PUBLIC_NODE_URLS`
-   - Value (exact, comma-separated, no spaces needed):
-     ```text
-     https://<backend>/nodes/1,https://<backend>/nodes/2,https://<backend>/nodes/3
-     ```
-   - Environments: **Production** (and **Preview** only if you will also add the
-     preview origin to `CORS_ALLOWED_ORIGINS`; otherwise previews show the
-     "Backend not configured" banner).
-4. Save.
-5. Go to **Deployments** → open the latest deployment → **⋯** → **Redeploy**.
-   Confirm **Use existing Build Cache** is off if the old value still appears so
-   the new public env is inlined into the client bundle.
-6. Wait for the deployment to become Ready, then open
-   <https://raft-x.vercel.app/> and hard-refresh.
+1. In `frontend/`, build with the three public gateway URLs:
+   ```bash
+   NEXT_PUBLIC_NODE_URLS=https://<backend>/nodes/1,https://<backend>/nodes/2,https://<backend>/nodes/3 npm run build
+   ```
+2. Serve the built console yourself over **HTTPS** (`npm run start`, or behind
+   an HTTPS reverse proxy). Add your console's exact origin to
+   `CORS_ALLOWED_ORIGINS` on Render and save/deploy the backend service.
+3. Open the console and hard-refresh it.
 
 You should see:
 
@@ -213,19 +205,17 @@ You should see:
 
 Important details:
 
-- Never use `http://` backend URLs on the HTTPS Vercel page; browsers block mixed
+- Never use `http://` backend URLs on an HTTPS console page; browsers block mixed
   content. Always use the `https://<backend>/...` URLs.
-- If you later add a custom frontend domain, add its exact origin (or a safe
-  pattern) to `CORS_ALLOWED_ORIGINS` on Render and save/deploy the service. The
-  default allowlist covers `https://raft-x.vercel.app` and localhost only.
+- The backend default allowlist covers localhost only. Add your console's exact
+  origin (or a safe pattern) to `CORS_ALLOWED_ORIGINS` on Render and save/deploy
+  the service.
 - If the page shows **Backend not configured**, `NEXT_PUBLIC_NODE_URLS` was
-  missing/invalid at build time. Fix the Vercel variable and redeploy; the
+  missing/invalid at build time. Fix the build-time variable and rebuild; the
   production build deliberately refuses to fall back to localhost.
 - If the page shows 403/CORS errors in the browser console, check that
-  `CORS_ALLOWED_ORIGINS` on Render contains `https://raft-x.vercel.app` and that
+  `CORS_ALLOWED_ORIGINS` on Render contains your console's exact origin and that
   Render finished restarting after the env change.
-- If new variables are added to Vercel for Production, remember that every
-  change requires a new deployment to affect the client bundle.
 
 ## 5. Local verification without cloud accounts
 
@@ -272,8 +262,8 @@ the authoring environment.
   with empty ephemeral data.
 - **Rollback backend:** Render Dashboard → service → **Deploys** → choose a
   previous deploy → **Rollback**.
-- **Update frontend:** push or change Vercel env → redeploy. Use Vercel's
-  deployment history to roll back the console.
+- **Update frontend:** rebuild the console with the current environment and
+  redeploy it on your host; roll back by deploying the previous build.
 - **Reset local data:** stop the local cluster and delete `data/` (or
   `data-container/` when using the container launcher).
 - **Persistence on Render Free:** not available. If durable demo data is
@@ -300,14 +290,14 @@ High-level steps:
    docker run -d --name raftx --restart unless-stopped \
      -p 127.0.0.1:10000:10000 \
      -e PORT=10000 \
-     -e CORS_ALLOWED_ORIGINS=https://raft-x.vercel.app \
+     -e CORS_ALLOWED_ORIGINS=https://console.example.com \
      -v raftx-data:/app/data \
      raftx-backend
    ```
    Using `-v raftx-data:/app/data` preserves Raft node data across container
    restarts on the VM's persistent disk.
-5. Put an HTTPS reverse proxy in front of the container. Vercel is HTTPS, so the
-   backend must also be HTTPS; plain `http://<vm-ip>:10000` would be blocked as
+5. Put an HTTPS reverse proxy in front of the container and serve the console
+   over HTTPS as well; the backend must be HTTPS too because browsers block
    mixed content. For example, install Caddy and point a domain at the VM:
    ```caddyfile
    backend.example.com {
@@ -316,7 +306,7 @@ High-level steps:
    ```
    Caddy obtains and renews the TLS certificate; then use
    `https://backend.example.com/nodes/1,...` as `NEXT_PUBLIC_NODE_URLS` and add
-   the frontend origin to `CORS_ALLOWED_ORIGINS`.
+   the console origin to `CORS_ALLOWED_ORIGINS`.
 6. Remember this is still three processes on one VM: it survives process
    crashes and traffic spikes, but a VM failure is still a single failure
    domain for the whole cluster.
@@ -330,8 +320,8 @@ What is protected:
 - CORS allowlist via `CORS_ALLOWED_ORIGINS`; unknown browser origins get 403.
 - Key ≤ 256 chars, value ≤ 8192 chars (backend), body ≤ 65,536 bytes (gateway).
 - Best-effort per-client rate limit (default 240 requests per 10 s).
-- Container runs as a non-root user; no secrets are stored in the repo; Render
-  terminates TLS.
+- Container runs as a non-root user; no secrets are stored in the repo; the
+  deployment host terminates TLS.
 
 What is **not** protected / not provided:
 
@@ -358,8 +348,6 @@ What is **not** protected / not provided:
 | Browser UI test (Chromium) against local gateway stack | **Passed** — 3/3 nodes, live status, write via follower forwarded, cold-start banner; production build without env shows configuration banner. |
 | Docker image build | **Not run** — Docker was unavailable in the authoring environment. |
 | Live Render deployment | **Not run** — requires your Render account; follow section 3. |
-| Live Vercel env update/redeploy | **Not run** — requires your Vercel account; follow section 4. |
 
 After completing sections 3 and 4, mark the live verification checks in section
-3 (First-deploy checks) and section 4 (browser checks) as done in your own notes.
-Until then, the existing public Vercel site is not connected to a backend.
+3 (First-deploy checks) and section 4 (console checks) as done in your own notes.

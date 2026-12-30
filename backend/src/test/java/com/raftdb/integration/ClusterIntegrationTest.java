@@ -28,8 +28,10 @@ import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.function.BooleanSupplier;
+import java.util.function.Predicate;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.fail;
 
@@ -255,6 +257,213 @@ class ClusterIntegrationTest {
     }
 
     @Test
+    void consensusEventsRecordElectionReplicationFailoverAndReconnect() throws Exception {
+        startCluster();
+        int oldLeaderId = waitForSingleLeader(List.of(1, 2, 3), 0, START_TIMEOUT_MS);
+        int oldLeaderPort = port[oldLeaderId];
+
+        waitUntil("all nodes committed a stable leader entry and journaled it", () -> {
+            JsonNode leader = statusOrNull(oldLeaderPort);
+            if (leader == null || !"LEADER".equals(leader.path("role").asText())) {
+                return false;
+            }
+            long leaderTerm = leader.path("currentTerm").asLong();
+            long index = leader.path("lastLogIndex").asLong();
+            if (leaderTerm < 1 || index < 1
+                    || leader.path("commitIndex").asLong() != index
+                    || !hasEventWhere(leader, "LOG_REPLICATION_PROGRESS", "matchIndex", index)
+                    || matchEvent(leader, "LEADER_ELECTED",
+                            event -> event.path("term").asLong() == leaderTerm
+                                    && event.path("details").path("leaderId").asInt() == oldLeaderId
+                                    && event.path("details").path("noopIndex").asLong() == index) == null) {
+                return false;
+            }
+            for (int id = 1; id <= NODE_COUNT; id++) {
+                JsonNode s = statusOrNull(port[id]);
+                if (s == null
+                        || s.path("currentTerm").asLong() != leaderTerm
+                        || s.path("lastLogIndex").asLong() != index
+                        || s.path("commitIndex").asLong() != index
+                        || !hasEventWhere(s, "COMMIT_INDEX_ADVANCED", "commitIndex", index)) {
+                    return false;
+                }
+                if (id == oldLeaderId) {
+                    if (!hasEvent(s, "APPEND_ENTRIES_RESPONSE")) {
+                        return false;
+                    }
+                } else if (!"FOLLOWER".equals(s.path("role").asText())
+                        || s.path("leaderId").asInt() != oldLeaderId
+                        || !hasEvent(s, "APPEND_ENTRIES_RECEIVED")
+                        || matchEvent(s, "FOLLOWER_LOG_SYNCED",
+                                event -> event.path("term").asLong() == leaderTerm
+                                        && event.path("details").path("leaderId").asInt() == oldLeaderId
+                                        && event.path("details").path("lastLogIndex").asLong() == index) == null) {
+                    return false;
+                }
+            }
+            return true;
+        }, WAIT_TIMEOUT_MS);
+
+        JsonNode oldLeader = statusOrNull(oldLeaderPort);
+        long oldTerm = oldLeader.path("currentTerm").asLong();
+        long baseIndex = oldLeader.path("lastLogIndex").asLong();
+        assertValidEventJournal(oldLeader);
+        for (String type : List.of(
+                "NODE_STARTED", "ELECTION_TIMEOUT", "ELECTION_STARTED",
+                "VOTE_REQUEST_SENT", "VOTE_REQUEST_RESPONSE", "VOTE_COUNT_UPDATED",
+                "LEADER_ELECTED", "APPEND_ENTRIES_SENT", "APPEND_ENTRIES_RESPONSE",
+                "LOG_REPLICATION_PROGRESS", "COMMIT_INDEX_ADVANCED")) {
+            assertTrue(hasEvent(oldLeader, type),
+                    "leader event journal must include " + type + ": " + oldLeader.path("events"));
+        }
+        assertTrue(eventIndex(oldLeader, "ELECTION_TIMEOUT") < eventIndex(oldLeader, "ELECTION_STARTED"),
+                "election timeout must precede election start");
+        JsonNode elected = matchEvent(oldLeader, "LEADER_ELECTED",
+                event -> event.path("term").asLong() == oldTerm
+                        && event.path("details").path("leaderId").asInt() == oldLeaderId
+                        && event.path("details").path("noopIndex").asLong() == baseIndex);
+        assertTrue(elected != null, "leader must journal the election at its current term: "
+                + oldLeader.path("events"));
+        assertEquals(oldLeaderId, elected.path("details").path("leaderId").asInt());
+        assertTrue(elected.path("details").path("votes").asInt() >= 2);
+        assertEquals(2, elected.path("details").path("quorum").asInt());
+
+        for (int id = 1; id <= NODE_COUNT; id++) {
+            JsonNode s = statusOrNull(port[id]);
+            assertValidEventJournal(s);
+            assertTrue(hasEvent(s, "NODE_STARTED"));
+        }
+
+        Reply put = put(oldLeaderPort, "events-key", "events-value");
+        assertEquals(200, put.status(), "PUT events-key: " + put.body());
+        long writtenIndex = mapper.readTree(put.body()).path("index").asLong();
+        assertEquals(baseIndex + 1, writtenIndex, "client write follows the committed leader entry");
+        waitUntil("all nodes committed and journaled entry " + writtenIndex, () -> {
+            for (int id = 1; id <= NODE_COUNT; id++) {
+                JsonNode s = statusOrNull(port[id]);
+                if (s == null
+                        || s.path("commitIndex").asLong() != writtenIndex
+                        || s.path("lastLogIndex").asLong() != writtenIndex
+                        || !hasEventWhere(s, "COMMIT_INDEX_ADVANCED", "commitIndex", writtenIndex)) {
+                    return false;
+                }
+                if (id == oldLeaderId) {
+                    if (!hasEventWhere(s, "LOG_REPLICATION_PROGRESS", "matchIndex", writtenIndex)) {
+                        return false;
+                    }
+                } else if (!hasEventWhere(s, "FOLLOWER_LOG_SYNCED", "lastLogIndex", writtenIndex)) {
+                    return false;
+                }
+            }
+            return true;
+        }, WAIT_TIMEOUT_MS);
+
+        String oldBootId = statusOrNull(oldLeaderPort).path("bootId").asText();
+        stopNode(oldLeaderId);
+        List<Integer> alive = new ArrayList<>();
+        for (int id = 1; id <= NODE_COUNT; id++) {
+            if (id != oldLeaderId) {
+                alive.add(id);
+            }
+        }
+        int newLeaderId = waitForSingleLeader(alive, oldTerm, WAIT_TIMEOUT_MS);
+        int newLeaderPort = port[newLeaderId];
+        long newTerm = statusOrNull(newLeaderPort).path("currentTerm").asLong();
+        assertTrue(newTerm > oldTerm, "new leader term must be above " + oldTerm);
+
+        waitUntil("new leader journaled its election", () -> {
+            JsonNode s = statusOrNull(newLeaderPort);
+            return s != null && matchEvent(s, "LEADER_ELECTED",
+                    event -> event.path("term").asLong() == newTerm
+                            && event.path("details").path("leaderId").asInt() == newLeaderId) != null;
+        }, WAIT_TIMEOUT_MS);
+        JsonNode newLeader = statusOrNull(newLeaderPort);
+        assertValidEventJournal(newLeader);
+        assertTrue(hasEvent(newLeader, "ELECTION_TIMEOUT"), "new election needs an election timeout");
+        boolean timeoutReportedOldLeader = false;
+        for (int id : alive) {
+            JsonNode s = statusOrNull(port[id]);
+            if (s != null && matchEvent(s, "ELECTION_TIMEOUT",
+                    event -> event.path("term").asLong() == oldTerm
+                            && event.path("details").path("previousLeaderId").asInt() == oldLeaderId) != null) {
+                timeoutReportedOldLeader = true;
+            }
+        }
+        assertTrue(timeoutReportedOldLeader,
+                "an election timeout must report the failed old leader Node " + oldLeaderId);
+        for (String type : List.of(
+                "ELECTION_STARTED", "VOTE_REQUEST_SENT", "VOTE_REQUEST_RESPONSE",
+                "VOTE_COUNT_UPDATED", "LEADER_ELECTED")) {
+            assertTrue(hasEventAtTerm(newLeader, type, newTerm),
+                    "new leader must journal " + type + " for term " + newTerm + ": " + newLeader.path("events"));
+        }
+        JsonNode newLeaderNoop = matchEvent(newLeader, "LEADER_ELECTED",
+                event -> event.path("term").asLong() == newTerm);
+        assertTrue(newLeaderNoop != null, "new leader must journal LEADER_ELECTED");
+        long newNoopIndex = newLeaderNoop.path("details").path("noopIndex").asLong();
+        assertEquals(baseIndex + 2, newNoopIndex,
+                "new leader appends its no-op after the two committed entries");
+
+        waitUntil("new leader journaled no reply from the stopped old leader", () -> {
+            JsonNode s = statusOrNull(newLeaderPort);
+            return s != null && matchEvent(s, "APPEND_ENTRIES_RESPONSE",
+                    event -> event.path("details").path("peerId").asInt() == oldLeaderId
+                            && "NO_REPLY".equals(event.path("details").path("outcome").asText())) != null;
+        }, WAIT_TIMEOUT_MS);
+
+        // Write while the old leader is down, so it must actually synchronize after restart.
+        Reply afterFailover = put(newLeaderPort, "events-after", "after");
+        assertEquals(200, afterFailover.status(), "PUT after failover: " + afterFailover.body());
+        long afterIndex = mapper.readTree(afterFailover.body()).path("index").asLong();
+        assertEquals(newNoopIndex + 1, afterIndex, "new write follows the new leader no-op");
+        for (int id : alive) {
+            int nodePort = port[id];
+            waitUntil("live node " + id + " committed entry " + afterIndex, () -> {
+                JsonNode s = statusOrNull(nodePort);
+                return s != null && s.path("commitIndex").asLong() == afterIndex
+                        && hasEventWhere(s, "COMMIT_INDEX_ADVANCED", "commitIndex", afterIndex);
+            }, WAIT_TIMEOUT_MS);
+        }
+
+        startNode(oldLeaderId);
+        waitUntil("restarted old leader reconnected and journaled its sync", () -> {
+            JsonNode s = statusOrNull(oldLeaderPort);
+            if (s == null
+                    || !"FOLLOWER".equals(s.path("role").asText())
+                    || s.path("leaderId").asInt() != newLeaderId
+                    || s.path("lastLogIndex").asLong() != afterIndex
+                    || s.path("commitIndex").asLong() != afterIndex) {
+                return false;
+            }
+            return hasEvent(s, "APPEND_ENTRIES_RECEIVED")
+                    && hasEventWhere(s, "FOLLOWER_LOG_SYNCED", "lastLogIndex", afterIndex)
+                    && hasEventWhere(s, "COMMIT_INDEX_ADVANCED", "commitIndex", afterIndex);
+        }, WAIT_TIMEOUT_MS);
+
+        JsonNode restarted = statusOrNull(oldLeaderPort);
+        assertValidEventJournal(restarted);
+        assertNotEquals(oldBootId, restarted.path("bootId").asText(),
+                "a restarted node process must get a new boot id");
+        assertEquals(1, restarted.path("events").get(0).path("seq").asLong());
+        assertEquals("NODE_STARTED", restarted.path("events").get(0).path("type").asText());
+
+        waitUntil("new leader journaled the recovered AppendEntries reply", () -> {
+            JsonNode s = statusOrNull(newLeaderPort);
+            return s != null && matchEvent(s, "APPEND_ENTRIES_RESPONSE",
+                    event -> event.path("details").path("peerId").asInt() == oldLeaderId
+                            && event.path("details").path("recovered").asBoolean()) != null;
+        }, WAIT_TIMEOUT_MS);
+
+        for (int id = 1; id <= NODE_COUNT; id++) {
+            JsonNode s = statusOrNull(port[id]);
+            assertValidEventJournal(s);
+            assertEquals(afterIndex, s.path("commitIndex").asLong(), "node " + id + " commitIndex");
+            assertTrue(hasEventWhere(s, "COMMIT_INDEX_ADVANCED", "commitIndex", afterIndex),
+                    "node " + id + " must journal entry " + afterIndex + " commit");
+        }
+    }
+
+    @Test
     void snapshotsTrimLogsAndRestartedNodesRestoreFromThem() throws Exception {
         snapshotInterval = 3;
         startCluster();
@@ -281,7 +490,8 @@ class ClusterIntegrationTest {
         }
 
         // Stop a follower. The live nodes write 3 more keys: commit 9, snapshot 9 on the live nodes.
-        int stoppedId = leaderId == 1 ? 2 : 1;
+        int stoppedId = leaderId == 2 ? 1 : 2;
+        String stoppedBootId = statusOrNull(port[stoppedId]).path("bootId").asText();
         stopNode(stoppedId);
         for (int i = 6; i <= 8; i++) {
             Reply put = put(leaderPort, "k" + i, "v" + i);
@@ -303,12 +513,20 @@ class ClusterIntegrationTest {
         // Restart the stopped follower. Its log ends at snapshot 6, so the leader sends its snapshot at 9.
         startNode(stoppedId);
         int restartedPort = port[stoppedId];
-        waitUntil("restarted node caught up to snapshot 9", () -> {
+        waitUntil("restarted node caught up to snapshot 9 and journaled it", () -> {
             JsonNode s = statusOrNull(restartedPort);
             return s != null && s.path("commitIndex").asLong() == 9
                     && s.path("snapshotIndex").asLong() == 9
-                    && s.path("lastLogIndex").asLong() == 9;
+                    && s.path("lastLogIndex").asLong() == 9
+                    && hasEventWhere(s, "SNAPSHOT_INSTALLED", "snapshotIndex", 9);
         }, WAIT_TIMEOUT_MS);
+        JsonNode restartedAfterSnapshot = statusOrNull(restartedPort);
+        assertValidEventJournal(restartedAfterSnapshot);
+        assertNotEquals(stoppedBootId, restartedAfterSnapshot.path("bootId").asText());
+        JsonNode leaderAfterSnapshot = statusOrNull(leaderPort);
+        assertTrue(leaderAfterSnapshot != null, "leader must still answer status");
+        assertTrue(hasEventWhere(leaderAfterSnapshot, "SNAPSHOT_SENT", "snapshotIndex", 9),
+                "leader must journal the snapshot it sent to the reconnecting follower");
         Reply read = get(restartedPort, "/kv/k8");
         assertEquals(200, read.status(), "GET k8 on restarted node: " + read.body());
         assertEquals("v8", mapper.readTree(read.body()).path("value").asText());
@@ -692,6 +910,60 @@ class ClusterIntegrationTest {
             return mapper.readTree(response.body());
         } catch (Exception e) {
             return null;
+        }
+    }
+
+    private static JsonNode matchEvent(JsonNode status, String type, Predicate<JsonNode> condition) {
+        for (JsonNode event : status.path("events")) {
+            if (type.equals(event.path("type").asText()) && condition.test(event)) {
+                return event;
+            }
+        }
+        return null;
+    }
+
+    private static boolean hasEvent(JsonNode status, String type) {
+        return matchEvent(status, type, event -> true) != null;
+    }
+
+    private static JsonNode firstEvent(JsonNode status, String type) {
+        return matchEvent(status, type, event -> true);
+    }
+
+    private static boolean hasEventWhere(JsonNode status, String type, String field, long value) {
+        return matchEvent(status, type, event -> event.path("details").path(field).isNumber()
+                && event.path("details").path(field).asLong() == value) != null;
+    }
+
+    private static boolean hasEventAtTerm(JsonNode status, String type, long term) {
+        return matchEvent(status, type, event -> event.path("term").asLong() == term) != null;
+    }
+
+    private static int eventIndex(JsonNode status, String type) {
+        int index = 0;
+        for (JsonNode event : status.path("events")) {
+            if (type.equals(event.path("type").asText())) {
+                return index;
+            }
+            index++;
+        }
+        return -1;
+    }
+
+    private static void assertValidEventJournal(JsonNode status) {
+        JsonNode events = status.path("events");
+        assertTrue(events.isArray(), "events must be an array: " + status);
+        assertTrue(status.path("bootId").asText().length() > 0, "bootId must be present: " + status);
+        long previousSeq = 0;
+        for (JsonNode event : events) {
+            long seq = event.path("seq").asLong();
+            assertTrue(seq > previousSeq, "event seq must strictly increase: " + events);
+            previousSeq = seq;
+            assertEquals(status.path("nodeId").asLong(), event.path("nodeId").asLong());
+            assertTrue(event.path("timestampMs").asLong() > 0, "event timestamp must be set: " + event);
+            assertTrue(event.path("type").asText().length() > 0, "event type must be set: " + event);
+            assertTrue(event.path("term").asLong() >= 0, "event term must be non-negative: " + event);
+            assertTrue(event.path("details").isObject(), "event details must be an object: " + event);
         }
     }
 

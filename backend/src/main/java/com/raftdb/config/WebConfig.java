@@ -13,8 +13,8 @@ import java.util.Arrays;
  *
  * The allowed origin patterns come from raftx.cors.allowed-origin-patterns
  * (application.properties), which in turn reads the CORS_ALLOWED_ORIGINS
- * environment variable. The default keeps local development working and allows
- * the published Vercel frontend.
+ * environment variable. The default keeps local development working; set
+ * CORS_ALLOWED_ORIGINS to the exact origin of any self-hosted console.
  */
 @Configuration
 public class WebConfig implements WebMvcConfigurer {
@@ -22,7 +22,7 @@ public class WebConfig implements WebMvcConfigurer {
     private final String[] allowedOriginPatterns;
 
     public WebConfig(@Value("${raftx.cors.allowed-origin-patterns:"
-            + "http://localhost:*,http://127.0.0.1:*,https://raft-x.vercel.app}") String origins) {
+            + "http://localhost:*,http://127.0.0.1:*}") String origins) {
         this.allowedOriginPatterns = Arrays.stream(origins.split(","))
                 .map(String::trim)
                 .filter(value -> !value.isEmpty())

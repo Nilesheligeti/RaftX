@@ -4,4 +4,7 @@ export const queryKeys = {
     all: ['status'] as const,
     node: (nodeId: number) => ['status', 'node', nodeId] as const,
   },
+  control: {
+    status: ['control', 'status'] as const,
+  },
 } as const

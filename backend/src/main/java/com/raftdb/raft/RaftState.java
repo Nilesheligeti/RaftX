@@ -1,6 +1,7 @@
 package com.raftdb.raft;
 
 import java.util.Map;
+import java.util.UUID;
 
 /**
  * Raft state of one node, shared by the Raft logic and the status endpoint.
@@ -10,6 +11,10 @@ import java.util.Map;
 public class RaftState {
 
     private final int nodeId;
+    /** Unique per running node process, so event sequences from restart do not collide. */
+    private final String bootId = UUID.randomUUID().toString();
+    /** Real consensus events observed by this running node. */
+    private final RaftEventLog eventLog;
 
     private volatile RaftRole role = RaftRole.FOLLOWER;
     private volatile long currentTerm = 0;
@@ -30,10 +35,19 @@ public class RaftState {
 
     public RaftState(int nodeId) {
         this.nodeId = nodeId;
+        this.eventLog = new RaftEventLog(nodeId);
     }
 
     public int getNodeId() {
         return nodeId;
+    }
+
+    public String getBootId() {
+        return bootId;
+    }
+
+    public RaftEventLog getEventLog() {
+        return eventLog;
     }
 
     public RaftRole getRole() {

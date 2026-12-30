@@ -20,8 +20,8 @@ JSON unless noted.
 - Request bodies must be valid JSON with `Content-Type: application/json`.
 - CORS: `WebConfig` allows origin patterns from
   `raftx.cors.allowed-origin-patterns` / `CORS_ALLOWED_ORIGINS` (default
-  `http://localhost:*`, `http://127.0.0.1:*`, `https://raft-x.vercel.app`) on
-  every path, for methods GET, POST, PUT, DELETE, OPTIONS, with any headers.
+  `http://localhost:*`, `http://127.0.0.1:*`) on every path, for methods GET,
+  POST, PUT, DELETE, OPTIONS, with any headers.
   Preflight `OPTIONS` requests are handled by Spring, or by the public gateway
   when requests go through `/nodes/{id}/...`.
 - KV safety limits: keys are at most 256 characters, values at most 8192
@@ -70,6 +70,23 @@ JSON unless noted.
     { "id": 1, "address": "localhost:8081", "matchIndex": -1, "nextIndex": -1 },
     { "id": 2, "address": "localhost:8082", "matchIndex": 3, "nextIndex": 4 },
     { "id": 3, "address": "localhost:8083", "matchIndex": 3, "nextIndex": 4 }
+  ],
+  "bootId": "3f2d3f0f-8c62-4f55-a2f2-5f8a2e0a6b1a",
+  "events": [
+    {
+      "seq": 12,
+      "timestampMs": 1798263939327,
+      "nodeId": 1,
+      "type": "LOG_REPLICATION_PROGRESS",
+      "term": 7,
+      "details": {
+        "leaderId": 1,
+        "peerId": 2,
+        "previousMatchIndex": 2,
+        "matchIndex": 3,
+        "entries": 1
+      }
+    }
   ]
 }
 ```
@@ -94,6 +111,14 @@ JSON unless noted.
 | `peers[].address` | string | `host:port` from `node.peers` |
 | `peers[].matchIndex` | long | Highest index known copied on this peer. `-1` for every row when this node is not the leader, including the leader's own row. |
 | `peers[].nextIndex` | long | Next index to send to this peer. `-1` when not leader, including the leader's own row. |
+| `bootId` | string | UUID generated when this node process starts. A restart gets a new id, so event sequences from different processes do not collide. |
+| `events` | array | Real consensus events emitted by this node process, oldest first. Bounded: the node keeps the newest 500 events and each `/status` reply includes the newest 160. |
+| `events[].seq` | long | Per-process sequence number, starting at 1 and increasing by 1 for each event. |
+| `events[].timestampMs` | long | Epoch milliseconds when the node emitted the event. |
+| `events[].nodeId` | int | Node that emitted the event. |
+| `events[].type` | string | One of `NODE_STARTED`, `ELECTION_TIMEOUT`, `ELECTION_STARTED`, `VOTE_REQUEST_SENT`, `VOTE_REQUEST_RESPONSE`, `VOTE_COUNT_UPDATED`, `ELECTION_FAILED`, `LEADER_ELECTED`, `LEADER_STEPPED_DOWN`, `APPEND_ENTRIES_SENT`, `APPEND_ENTRIES_RECEIVED`, `APPEND_ENTRIES_RESPONSE`, `LOG_REPLICATION_PROGRESS`, `FOLLOWER_LOG_SYNCED`, `COMMIT_INDEX_ADVANCED`, `SNAPSHOT_SENT`, `SNAPSHOT_INSTALLED`. |
+| `events[].term` | long | Raft term the event belongs to (for a timeout or failed election, the term that ended). |
+| `events[].details` | object | Event-specific scalar values observed by the emitting node (ids, terms, log/commit/snapshot indexes, counts, outcome or reason strings, booleans). Field presence depends on the event type. |
 
 - **Error responses:** No controller-level errors. If the node is down the
   client gets a connection error/timeout. HTTP 500 can only come from an
@@ -101,6 +126,15 @@ JSON unless noted.
 - **Notes:** Polled by the console and used by the start script. `snapshotIndex`
   is part of the frontend status schema and is shown on the Cluster, Nodes and
   Consensus pages.
+- **Event journal:** Events are recorded at the existing Raft transition and
+  RPC points without changing the consensus algorithm. Publishing a snapshot
+  never invents a state change; the event only reports what the node actually
+  observed. Entry-carrying AppendEntries, vote attempts and replies, election
+  timeouts/results, role changes, replication progress and commit advances are
+  journaled; steady-state empty heartbeats are summarized (first contact,
+  failure/recovery, heartbeat gap) so the journal stays readable. The
+  visualization reads these events from the same one-second `/status` poll and
+  orders them chronologically by node timestamp, then node id and sequence.
 
 ### 1.1a GET /health
 

@@ -40,7 +40,17 @@ class StatusControllerTest {
                 .andExpect(jsonPath("$.snapshotIndex").value(0))
                 .andExpect(jsonPath("$.peers.length()").value(3))
                 .andExpect(jsonPath("$.peers[1].id").value(2))
-                .andExpect(jsonPath("$.peers[1].address").value("localhost:8082"));
+                .andExpect(jsonPath("$.peers[1].address").value("localhost:8082"))
+                .andExpect(jsonPath("$.bootId").isNotEmpty())
+                .andExpect(jsonPath("$.events.length()").value(1))
+                .andExpect(jsonPath("$.events[0].seq").value(1))
+                .andExpect(jsonPath("$.events[0].nodeId").value(1))
+                .andExpect(jsonPath("$.events[0].type").value("NODE_STARTED"))
+                .andExpect(jsonPath("$.events[0].term").value(0))
+                .andExpect(jsonPath("$.events[0].timestampMs").isNumber())
+                .andExpect(jsonPath("$.events[0].details.role").value("FOLLOWER"))
+                .andExpect(jsonPath("$.events[0].details.lastLogIndex").value(0))
+                .andExpect(jsonPath("$.events[0].details.commitIndex").value(0));
     }
 
     @Test

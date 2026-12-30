@@ -119,3 +119,22 @@ Legend:
 - [x] F3-4 `InstallSnapshot` RPC: the leader sends its snapshot to a follower behind the trimmed log; the follower installs it without rolling committed state back
 - [x] F3-5 Tests for snapshot store, log compaction, `RaftNode` snapshot rules, RPC, status and 3-node restore (full suite 139 tests)
 - [x] F3-6 Live 3-node check and real results in PROGRESS.md
+
+## Feature 4: Workload Simulator (E-commerce, Cache, Sessions)
+
+- [x] F4-1 Shared consensus-only workload support (`ReplicatedStore`, leader forwarding, controller base)
+- [x] F4-2 E-commerce inventory endpoints with atomic purchase and concurrent no-oversell protection
+- [x] F4-3 Distributed cache endpoints with lazy replicated TTL expiration
+- [x] F4-4 User session endpoints with TTL and explicit lazy replicated expiry
+- [x] F4-5 `/workloads` frontend simulator with four profiles, config, Start/Pause/Stop, live logs, counters, duration and throughput chart
+- [x] F4-6 Backend tests (`WorkloadControllersTest` 6 tests; full suite 161 pass) and frontend typecheck/lint/build
+- [x] F4-7 Live 3-node test covering concurrent operations, follower forwarding, lazy expiry, banking regression, leader kill and recovery
+
+## Follow-up: Benchmark Debugging and Verification
+
+- [x] F5-1 Fix benchmark configuration validation, add key-size input, fix read-only/mixed write counts and read-key seeding
+- [x] F5-2 Rewrite benchmark engine with bounded worker pool, per-request timeout, cancellation, leader rediscovery and live progress
+- [x] F5-3 Correct lifecycle statuses, latency/accounting/rate metrics, unavailable-value display, replication-delay matching and throughput chart bucketing
+- [x] F5-4 Add dependency-free benchmark regression suite (`npm run test:benchmark`, 13 tests)
+- [x] F5-5 Live browser verification on 3-node cluster: 100/1,000 requests, read-only, write-only, mixed, stop/reset/rerun, invalid config, leader failure and recovery, data preservation
+- [x] F5-6 Frontend typecheck/lint/build, backend tests and `docs/BENCHMARK_DEBUGGING_REPORT.md`

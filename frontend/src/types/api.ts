@@ -11,6 +11,39 @@ export interface PeerInfo {
   nextIndex: number
 }
 
+export type RaftEventType =
+  | 'NODE_STARTED'
+  | 'ELECTION_TIMEOUT'
+  | 'ELECTION_STARTED'
+  | 'VOTE_REQUEST_SENT'
+  | 'VOTE_REQUEST_RESPONSE'
+  | 'VOTE_COUNT_UPDATED'
+  | 'ELECTION_FAILED'
+  | 'LEADER_ELECTED'
+  | 'LEADER_STEPPED_DOWN'
+  | 'APPEND_ENTRIES_SENT'
+  | 'APPEND_ENTRIES_RECEIVED'
+  | 'APPEND_ENTRIES_RESPONSE'
+  | 'LOG_REPLICATION_PROGRESS'
+  | 'FOLLOWER_LOG_SYNCED'
+  | 'COMMIT_INDEX_ADVANCED'
+  | 'SNAPSHOT_SENT'
+  | 'SNAPSHOT_INSTALLED'
+
+export type RaftEventDetailValue = string | number | boolean | null
+
+export type RaftEventDetails = Record<string, RaftEventDetailValue>
+
+/** One real event from a node's in-memory journal, exposed through /status. */
+export interface RaftEvent {
+  seq: number
+  timestampMs: number
+  nodeId: number
+  type: RaftEventType
+  term: number
+  details: RaftEventDetails
+}
+
 export interface NodeStatus {
   nodeId: number
   host: string
@@ -26,6 +59,10 @@ export interface NodeStatus {
   lastHeartbeatTime: number
   uptimeMs: number
   peers: PeerInfo[]
+  /** Unique per running node process; separates event sequences across restarts. */
+  bootId: string
+  /** Recent real consensus events in sequence order (oldest first). */
+  events: RaftEvent[]
 }
 
 export interface KvValueResponse {
@@ -56,3 +93,48 @@ export interface NodeConfig {
   id: number
   baseUrl: string
 }
+
+export type ControlNodeState =
+  | 'STOPPED'
+  | 'STARTING'
+  | 'RUNNING'
+  | 'STOPPING'
+  | 'CRASHED'
+
+export interface ControlNodeInfo {
+  nodeId: number
+  port: number
+  state: ControlNodeState
+}
+
+/** Reply from GET /control/status on the managing gateway. */
+export interface ControlStatus {
+  enabled: boolean
+  busy: boolean
+  activeOperation: string | null
+  nodes: ControlNodeInfo[]
+  /** Present when lifecycle control is disabled on this gateway. */
+  message?: string
+}
+
+export type ControlActionResultType =
+  | 'stopped'
+  | 'restarted'
+  | 'started'
+  | 'leader_failed'
+
+/** Reply from a successful POST control action. */
+export interface ControlActionResult {
+  ok: true
+  action: ControlActionResultType
+  nodeId: number
+  state: ControlNodeState
+  message: string
+  leaderId?: number
+  term?: number
+}
+
+export type ControlActionRequest =
+  | { type: 'stop'; nodeId: number }
+  | { type: 'restart'; nodeId: number }
+  | { type: 'leader-failure' }

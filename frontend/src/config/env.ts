@@ -64,3 +64,54 @@ export const STATUS_POLL_MS = 1000
 // clear error while polling continues every second.
 export const STATUS_TIMEOUT_MS = 2500
 export const KV_TIMEOUT_MS = 8000
+export const CONTROL_POLL_MS = 2000
+export const CONTROL_STATUS_TIMEOUT_MS = 3000
+// A restart can stop a process gracefully and wait up to 20 s for startup,
+// then the gateway reply also crosses the public proxy. Leave generous room.
+export const CONTROL_ACTION_TIMEOUT_MS = 45_000
+
+function gatewayOriginFromNodeUrls(nodeUrls: NodeConfig[]): string | null {
+  for (const node of nodeUrls) {
+    try {
+      const url = new URL(node.baseUrl)
+      // Deployed nodes use https://<gateway>/nodes/1, /nodes/2, /nodes/3.
+      if (/^\/nodes\/[1-3]\/?$/.test(url.pathname)) {
+        return url.origin
+      }
+    } catch {
+      // Ignore malformed entries; NODE_CONFIGS already filters valid URLs.
+    }
+  }
+  return null
+}
+
+/**
+ * Base URL of the gateway control plane. In a gateway deployment the control
+ * API lives at the same origin as /nodes/{id}; local development talks to the
+ * supervised gateway on port 10000 unless NEXT_PUBLIC_CONTROL_URL overrides it.
+ */
+export function parseControlUrl(
+  raw: string | undefined,
+  nodeUrls: NodeConfig[],
+  allowLocalFallback = true,
+): string | null {
+  const trimmed = (raw ?? '').trim()
+  if (trimmed.length > 0) {
+    const normalized = normalizeBaseUrl(trimmed)
+    if (normalized) {
+      return normalized
+    }
+    console.warn('NEXT_PUBLIC_CONTROL_URL is not a valid http(s) URL.')
+  }
+  const derived = gatewayOriginFromNodeUrls(nodeUrls)
+  if (derived) {
+    return derived
+  }
+  return allowLocalFallback ? 'http://localhost:10000' : null
+}
+
+export const CONTROL_URL = parseControlUrl(
+  process.env.NEXT_PUBLIC_CONTROL_URL,
+  NODE_CONFIGS,
+  process.env.NODE_ENV !== 'production',
+)

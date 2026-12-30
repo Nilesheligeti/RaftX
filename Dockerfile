@@ -12,7 +12,7 @@ RUN cd backend && mvn -B -q package -DskipTests
 
 COPY gateway/src gateway/src
 RUN mkdir -p gateway-classes \
-    && javac -d gateway-classes gateway/src/main/java/com/raftx/gateway/PublicGateway.java
+    && javac -d gateway-classes gateway/src/main/java/com/raftx/gateway/*.java
 
 FROM eclipse-temurin:17-jre-jammy
 

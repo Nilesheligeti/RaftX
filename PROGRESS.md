@@ -2,6 +2,48 @@
 
 Newest entries are at the top.
 
+## 2026-12-30 - Benchmark Debugging and Verification
+
+### What was fixed
+
+- Rewrote the benchmark configuration, engine, metrics, dashboard and charts under `frontend/src/features/benchmark/` without adding backend endpoints or changing Raft consensus. Full report: `docs/BENCHMARK_DEBUGGING_REPORT.md`.
+- Configuration now has Key size (20–200, default 32) and Value size with full validation for all fields. Fixed `countWrites`: ratio 0 is read-only (0 writes), ratio 1 is write-only, mixed ratios distribute writes deterministically across request indices.
+- Engine now uses a bounded worker pool (`min(concurrentClients, totalRequests)`) with lazy task generation, real `PUT /kv/{key}` writes and linearizable `GET /kv/{key}?consistent=true` reads through the leader. Keys are isolated as `bk_<runId>_<slot>` padded to exact key size; read keys are seeded with real PUTs before measurement (seeding excluded from metrics and reported separately).
+- Added 10 s per-request timeout, `AbortController` cancellation of in-flight requests, duplicate-start guard, and leader rediscovery via `/status` across configured nodes on timeout/network/502/503/504. In-flight failed writes are not retried.
+- Added lifecycle states `running/completed/cancelled/duration-exceeded` plus dashboard `failed`, live progress snapshots/charts, accurate `completed = successful + failed`, `attempted = completed + cancelled`, `unattempted = planned - attempted`, min/max/P50/P95/P99 latency, success/error rates, timeout count and success-only/completed throughput. Unavailable metrics render `—` / explicit no-data messages instead of zero.
+- Replication delay now requires matched non-heartbeat leader `APPEND_ENTRIES_SENT` → follower `FOLLOWER_LOG_SYNCED` events (term, leader, peer, prevLogIndex, entry count/log index), discards negative skew and supports the run window. Throughput chart buckets successful completions by timestamp with auto-scaled bucket width.
+- Added dependency-free regression suite `frontend/scripts/benchmark-regression.mjs` and `npm run test:benchmark` (13 tests). Updated README, TASKS and added `docs/BENCHMARK_DEBUGGING_REPORT.md`.
+
+### Checks run (actual results)
+
+- `cd frontend && npm run typecheck`: passed. `npm run lint`: passed (0 errors/warnings).
+- `cd frontend && npm run test:benchmark`: 13 passed, 0 failed.
+- `cd frontend && npm run build`: passed; `/benchmark` and all existing routes generated.
+- `cd backend && mvn -B test`: final clean run passed — 161 tests run, 0 failures, 0 errors, 0 skipped (2m07s). Earlier runs under heavy machine load hit transient timing failures in the pre-existing `ClusterIntegrationTest` (no-op commit wait, quorum-loss assertion, snapshot-journal/restart waits); the failing snapshot test passed in isolation (1/1, 11.16 s) and the full suite passed once the local cluster and dev server were stopped. Backend/Raft code was not modified by the benchmark changes.
+- Live browser checks on the 3-node cluster: 100 mixed requests (100/100 success, 11.86 ops/s), 1,000 mixed requests (1000/1000, 35.27 ops/s, live charts), 60 read-only (60/60, 43.13 ops/s, 60 seeds), reset + 10 write-only (10/10), then 60 read-only (60/60); invalid total 0 disabled Start with validation alert; Stop during 300 write-only requests produced Cancelled (239 successful, 8 cancelled in flight, 53 unattempted, 0 failed) and a rerun after Reset succeeded.
+- Leader failure live test: controlled kill of leader node 3 after a +12-commit burst during 1,000 write-only requests; node 2 became leader at term 96; run completed with 959 successful, 41 failed, 0 timeouts, 95.9% success, 12.95 successful ops/s and visible throughput dip/recovery. Node 3 was restarted; all 3 nodes converged (leader node 3, term 126, commit 2618). Protected pre-existing keys `protected_benchmark_key=keep-me-unchanged-123` and `bench_par_probe=hello` survived.
+- Temporary transient `/status` polling errors appeared in the browser console only while nodes were down/unreachable (and two isolated status polls during the first 1,000-request run, with all benchmark requests successful).
+- Noted existing Raft behavior: under this machine's load, elections can split for several terms during leader failure/restart; Raft was not modified and the benchmark reports failures during the outage then succeeds after the new leader is elected. Gateway's 240 requests/10 s limit remains a deployment constraint.
+
+## 2026-12-30 - Feature 4: Workload Simulator (E-commerce, Cache, Sessions)
+
+### What was built
+
+- Added workload controllers using the existing Raft consensus APIs:
+  - `EcommerceController` (`/ecommerce`): products, stock updates, availability and atomic single-command purchases with leader-side locking.
+  - `CacheController` (`/cache`): insert/read/update/delete with JSON `{value, expiresAt}` and lazy application-level expiration via replicated DELETE.
+  - `SessionController` (`/sessions`): create/retrieve/update/delete plus explicit expire, default 30-minute TTL, lazy TTL removal via replicated DELETE.
+- Shared `com.raftdb.workload` support: `ReplicatedStore` (ReadIndex reads and `RaftNode.propose` writes), `WorkloadControllerSupport`, `WorkloadForwarder` (whole-request forwarding to the leader via JDK `HttpClient`, preserving error bodies) and `WorkloadErrorResponse`.
+- New `/workloads` frontend page with workload profile selection (Banking, E-commerce, Distributed Cache, User Sessions), operation count and concurrent client inputs, Start/Pause/Resume/Stop/Reset controls, live operation logs, success/failure counters, duration, throughput summary and per-second throughput chart.
+- Existing `/banking` page and Stage 5A behavior preserved; bank transfer remains two non-atomic replicated writes.
+- Full implementation and test report: `docs/FEATURE4_WORKLOAD_SIMULATOR_REPORT.md`.
+
+### Checks run (actual results)
+
+- `cd backend && mvn -B clean test`: BUILD SUCCESS, Tests run: 161, Failures: 0, Errors: 0, Skipped: 0 (includes 6 new `WorkloadControllersTest` tests). One earlier full run hit two timing-sensitive pre-existing `ClusterIntegrationTest` failures; immediate rerun passed all 161.
+- Frontend: `npm run typecheck`, `npm run lint` and `npm run build` all passed (static routes include `/workloads`).
+- Live 3-node test passed: 20 concurrent e-commerce purchases on stock 10 gave 10 OK / 10 rejected / final stock 0; cache and session CRUD/expiry via follower forwarding passed; lazy expiry verified removed via consistent `/kv` read; bank regression passed; killing the leader during 6 concurrent purchase loops produced 211 OK / 3 failures, new leader had exactly 211 committed purchases and state, restarted node converged at commitIndex 251 across all 3 nodes. Live processes/artifacts cleaned up.
+
 ## 2026-12-26 - Follow-up: Snapshots and Log Compaction Review
 
 ### What changed

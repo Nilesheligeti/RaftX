@@ -70,6 +70,12 @@ public class RaftNode implements RaftRpcHandler {
 
     private static final Logger log = LoggerFactory.getLogger(RaftNode.class);
 
+    /** Reason codes stored in election-failure and leader-step-down events. */
+    private static final String REASON_ELECTION_TIMEOUT = "election_timeout";
+    private static final String REASON_HIGHER_TERM = "higher_term";
+    private static final String REASON_LEADER_CONTACT = "leader_contact";
+    private static final String REASON_CHECK_QUORUM = "check_quorum";
+
     private final NodeProperties properties;
     private final RaftState state;
     private final RaftLog raftLog;
@@ -114,6 +120,23 @@ public class RaftNode implements RaftRpcHandler {
      * is handled) is stale and must not start an election. Guarded by lock.
      */
     private long electionEpoch = 0;
+
+    // Event publishing bookkeeping only. None of these fields is read by the
+    // Raft algorithm; they keep steady-state empty heartbeats out of the event
+    // journal while still journaling first contact, failures and recovery.
+    /** Peers whose first AppendEntries in this leader term was journaled. */
+    private final Set<Integer> appendPeersAnnounced = new HashSet<>();
+    /** Peers whose first AppendEntries reply in this leader term was journaled. */
+    private final Set<Integer> appendResponsesAnnounced = new HashSet<>();
+    /** Last entry-carrying AppendEntries request shape journaled per peer in this leader term. */
+    private final Map<Integer, String> lastAppendSendKeys = new HashMap<>();
+    /** Peers whose first snapshot attempt in this leader term was journaled. */
+    private final Set<Integer> snapshotPeersAnnounced = new HashSet<>();
+    /** Peers currently getting no AppendEntries reply in this leader term. */
+    private final Set<Integer> unreachableAppendPeers = new HashSet<>();
+    /** Last follower-side heartbeat term and leader journaled, or -1. */
+    private long loggedHeartbeatTerm = -1;
+    private int loggedHeartbeatLeaderId = -1;
 
     public RaftNode(NodeProperties properties,
                     RaftState state,
@@ -205,6 +228,12 @@ public class RaftNode implements RaftRpcHandler {
             if (commitMovedUp) {
                 persistMetadata();
             }
+            Map<String, Object> startedDetails = new LinkedHashMap<>();
+            startedDetails.put("role", state.getRole().name());
+            startedDetails.put("lastLogIndex", state.getLastLogIndex());
+            startedDetails.put("commitIndex", state.getCommitIndex());
+            startedDetails.put("snapshotIndex", state.getSnapshotIndex());
+            recordEventLocked(RaftEventType.NODE_STARTED, state.getCurrentTerm(), startedDetails);
             running = true;
             resetElectionTimer();
             log.info("Node {} started as FOLLOWER: term={}, votedFor={}, logEntries={}, commitIndex={}, "
@@ -393,6 +422,27 @@ public class RaftNode implements RaftRpcHandler {
                 // Stale timer: a valid heartbeat, vote grant or snapshot moved the deadline.
                 return;
             }
+            RaftRole previousRole = state.getRole();
+            long previousTerm = state.getCurrentTerm();
+            int previousLeaderId = state.getLeaderId();
+            int previousVotes = previousRole == RaftRole.CANDIDATE ? grantedVotes.size() : 0;
+
+            Map<String, Object> timeoutDetails = new LinkedHashMap<>();
+            timeoutDetails.put("previousRole", previousRole.name());
+            timeoutDetails.put("previousLeaderId", previousLeaderId);
+            timeoutDetails.put("candidateId", properties.getId());
+            timeoutDetails.put("votes", previousVotes);
+            timeoutDetails.put("quorum", quorum);
+            recordEventLocked(RaftEventType.ELECTION_TIMEOUT, previousTerm, timeoutDetails);
+            if (previousRole == RaftRole.CANDIDATE) {
+                Map<String, Object> failedDetails = new LinkedHashMap<>();
+                failedDetails.put("candidateId", properties.getId());
+                failedDetails.put("votes", previousVotes);
+                failedDetails.put("quorum", quorum);
+                failedDetails.put("reason", REASON_ELECTION_TIMEOUT);
+                recordEventLocked(RaftEventType.ELECTION_FAILED, previousTerm, failedDetails);
+            }
+
             // Start a new election: new term, vote for ourselves.
             state.setRole(RaftRole.CANDIDATE);
             state.setCurrentTerm(state.getCurrentTerm() + 1);
@@ -407,6 +457,19 @@ public class RaftNode implements RaftRpcHandler {
             // Schedule the next timeout now, in case this election does not finish.
             resetElectionTimer();
             targets = otherPeers;
+
+            Map<String, Object> startedDetails = new LinkedHashMap<>();
+            startedDetails.put("candidateId", properties.getId());
+            startedDetails.put("quorum", quorum);
+            startedDetails.put("lastLogIndex", raftLog.lastIndex());
+            startedDetails.put("lastLogTerm", raftLog.lastTerm());
+            recordEventLocked(RaftEventType.ELECTION_STARTED, electionTerm, startedDetails);
+            Map<String, Object> voteCountDetails = new LinkedHashMap<>();
+            voteCountDetails.put("candidateId", properties.getId());
+            voteCountDetails.put("votes", grantedVotes.size());
+            voteCountDetails.put("quorum", quorum);
+            voteCountDetails.put("voterId", properties.getId());
+            recordEventLocked(RaftEventType.VOTE_COUNT_UPDATED, electionTerm, voteCountDetails);
 
             log.info("Node {} started election for term {} (log lastIndex={}, lastTerm={})",
                     properties.getId(), electionTerm, raftLog.lastIndex(), raftLog.lastTerm());
@@ -430,6 +493,12 @@ public class RaftNode implements RaftRpcHandler {
             }
             request = new RequestVoteRequest(
                     electionTerm, properties.getId(), raftLog.lastIndex(), raftLog.lastTerm());
+            Map<String, Object> sentDetails = new LinkedHashMap<>();
+            sentDetails.put("candidateId", properties.getId());
+            sentDetails.put("peerId", peerId);
+            sentDetails.put("lastLogIndex", request.lastLogIndex());
+            sentDetails.put("lastLogTerm", request.lastLogTerm());
+            recordEventLocked(RaftEventType.VOTE_REQUEST_SENT, electionTerm, sentDetails);
         }
 
         RequestVoteResponse response;
@@ -437,12 +506,26 @@ public class RaftNode implements RaftRpcHandler {
             response = peerClient.requestVote(address, request);
         } catch (RestClientException e) {
             log.debug("Node {} got no vote reply from node {}: {}", properties.getId(), peerId, e.getMessage());
+            Map<String, Object> replyDetails = new LinkedHashMap<>();
+            replyDetails.put("candidateId", properties.getId());
+            replyDetails.put("peerId", peerId);
+            replyDetails.put("outcome", "NO_REPLY");
+            replyDetails.put("granted", false);
+            state.getEventLog().record(RaftEventType.VOTE_REQUEST_RESPONSE, electionTerm, replyDetails);
             return; // Peer is down or slow. No vote from it.
         }
 
         synchronized (lock) {
+            Map<String, Object> replyDetails = new LinkedHashMap<>();
+            replyDetails.put("candidateId", properties.getId());
+            replyDetails.put("peerId", peerId);
+            replyDetails.put("outcome", response.voteGranted() ? "GRANTED" : "REJECTED");
+            replyDetails.put("granted", response.voteGranted());
+            replyDetails.put("responseTerm", response.term());
+            recordEventLocked(RaftEventType.VOTE_REQUEST_RESPONSE, electionTerm, replyDetails);
+
             if (response.term() > state.getCurrentTerm()) {
-                stepDown(response.term());
+                stepDown(response.term(), REASON_HIGHER_TERM, peerId);
                 return;
             }
             if (state.getRole() != RaftRole.CANDIDATE || state.getCurrentTerm() != electionTerm) {
@@ -451,6 +534,12 @@ public class RaftNode implements RaftRpcHandler {
             if (response.voteGranted() && grantedVotes.add(peerId)) {
                 log.info("Node {} got vote from node {} for term {} ({}/{})",
                         properties.getId(), peerId, electionTerm, grantedVotes.size(), quorum);
+                Map<String, Object> voteCountDetails = new LinkedHashMap<>();
+                voteCountDetails.put("candidateId", properties.getId());
+                voteCountDetails.put("votes", grantedVotes.size());
+                voteCountDetails.put("quorum", quorum);
+                voteCountDetails.put("voterId", peerId);
+                recordEventLocked(RaftEventType.VOTE_COUNT_UPDATED, electionTerm, voteCountDetails);
                 if (grantedVotes.size() >= quorum) {
                     becomeLeader();
                 }
@@ -479,6 +568,12 @@ public class RaftNode implements RaftRpcHandler {
             lastPeerContactNanos.put(peer.getKey(), now);
         }
         startHeartbeatTask();
+        Map<String, Object> electedDetails = new LinkedHashMap<>();
+        electedDetails.put("leaderId", properties.getId());
+        electedDetails.put("votes", grantedVotes.size());
+        electedDetails.put("quorum", quorum);
+        electedDetails.put("noopIndex", noopIndex);
+        recordEventLocked(RaftEventType.LEADER_ELECTED, state.getCurrentTerm(), electedDetails);
         // A one-node cluster commits the no-op at once. A larger cluster needs peer replies.
         advanceCommitIndex();
         log.info("Node {} became LEADER for term {} (no-op entry at index {})",
@@ -490,8 +585,8 @@ public class RaftNode implements RaftRpcHandler {
      * Update term, clear the vote, become a follower and restart the election timer.
      * Must be called while holding the lock.
      */
-    private void stepDown(long newTerm) {
-        becomeFollower(newTerm, -1);
+    private void stepDown(long newTerm, String reason, int sourcePeerId) {
+        becomeFollower(newTerm, -1, reason, sourcePeerId);
         persistMetadata();
         resetElectionTimer();
         log.info("Node {} stepped down to FOLLOWER at term {}", properties.getId(), newTerm);
@@ -504,7 +599,33 @@ public class RaftNode implements RaftRpcHandler {
      * Does not save metadata or touch the election timer. Callers do that.
      * Must be called while holding the lock.
      */
-    private void becomeFollower(long newTerm, int newLeaderId) {
+    private void becomeFollower(long newTerm, int newLeaderId, String reason, Integer sourcePeerId) {
+        RaftRole oldRole = state.getRole();
+        long oldTerm = state.getCurrentTerm();
+        if (oldRole == RaftRole.CANDIDATE) {
+            Map<String, Object> failedDetails = new LinkedHashMap<>();
+            failedDetails.put("candidateId", properties.getId());
+            failedDetails.put("votes", grantedVotes.size());
+            failedDetails.put("quorum", quorum);
+            failedDetails.put("reason", reason);
+            if (sourcePeerId != null) {
+                failedDetails.put("peerId", sourcePeerId);
+            }
+            if (newTerm > oldTerm) {
+                failedDetails.put("newTerm", newTerm);
+            }
+            recordEventLocked(RaftEventType.ELECTION_FAILED, oldTerm, failedDetails);
+        } else if (oldRole == RaftRole.LEADER) {
+            Map<String, Object> stepDownDetails = new LinkedHashMap<>();
+            stepDownDetails.put("leaderId", properties.getId());
+            stepDownDetails.put("previousTerm", oldTerm);
+            stepDownDetails.put("newTerm", Math.max(oldTerm, newTerm));
+            stepDownDetails.put("reason", reason);
+            if (sourcePeerId != null) {
+                stepDownDetails.put("peerId", sourcePeerId);
+            }
+            recordEventLocked(RaftEventType.LEADER_STEPPED_DOWN, Math.max(oldTerm, newTerm), stepDownDetails);
+        }
         if (newTerm > state.getCurrentTerm()) {
             state.setCurrentTerm(newTerm);
             state.setVotedFor(-1);
@@ -541,11 +662,21 @@ public class RaftNode implements RaftRpcHandler {
         }
         state.setLeaderNextIndex(next);
         state.setLeaderMatchIndex(match);
+        appendPeersAnnounced.clear();
+        appendResponsesAnnounced.clear();
+        lastAppendSendKeys.clear();
+        snapshotPeersAnnounced.clear();
+        unreachableAppendPeers.clear();
     }
 
     private void clearLeaderTracking() {
         state.setLeaderNextIndex(Map.of());
         state.setLeaderMatchIndex(Map.of());
+        appendPeersAnnounced.clear();
+        appendResponsesAnnounced.clear();
+        lastAppendSendKeys.clear();
+        snapshotPeersAnnounced.clear();
+        unreachableAppendPeers.clear();
     }
 
     /** Must be called while holding the lock. */
@@ -585,7 +716,7 @@ public class RaftNode implements RaftRpcHandler {
             if (!hasMajorityContact(System.nanoTime())) {
                 log.info("Node {} has no majority contact within {} ms, stepping down to FOLLOWER at term {}",
                         properties.getId(), checkQuorumTimeoutMs(), term);
-                becomeFollower(term, -1);
+                becomeFollower(term, -1, REASON_CHECK_QUORUM, null);
                 resetElectionTimer();
                 return;
             }
@@ -646,24 +777,86 @@ public class RaftNode implements RaftRpcHandler {
     /** Send one AppendEntries to one peer and handle the reply. Runs outside the lock. */
     private void appendEntriesToPeer(int peerId, String address, long term, AppendEntriesRequest request,
                                      long round) {
+        synchronized (lock) {
+            if (state.getRole() == RaftRole.LEADER && state.getCurrentTerm() == term) {
+                boolean heartbeat = request.entries().isEmpty();
+                boolean firstPeerSend = appendPeersAnnounced.add(peerId);
+                boolean shouldLog;
+                if (heartbeat) {
+                    shouldLog = firstPeerSend;
+                } else {
+                    // Retrying the same unacknowledged request every heartbeat is one
+                    // real send attempt; journal it again when the request changes.
+                    String sendKey = request.prevLogIndex() + ":" + request.entries().size()
+                            + ":" + request.leaderCommit();
+                    shouldLog = !sendKey.equals(lastAppendSendKeys.get(peerId));
+                    if (shouldLog) {
+                        lastAppendSendKeys.put(peerId, sendKey);
+                    }
+                }
+                if (shouldLog) {
+                    Map<String, Object> sentDetails = new LinkedHashMap<>();
+                    sentDetails.put("leaderId", properties.getId());
+                    sentDetails.put("peerId", peerId);
+                    sentDetails.put("heartbeat", heartbeat);
+                    sentDetails.put("entries", request.entries().size());
+                    sentDetails.put("prevLogIndex", request.prevLogIndex());
+                    sentDetails.put("prevLogTerm", request.prevLogTerm());
+                    sentDetails.put("leaderCommit", request.leaderCommit());
+                    sentDetails.put("lastLogIndex", state.getLastLogIndex());
+                    if (!heartbeat) {
+                        sentDetails.put("firstEntryIndex", request.prevLogIndex() + 1);
+                        sentDetails.put("lastEntryIndex", request.prevLogIndex() + request.entries().size());
+                    }
+                    recordEventLocked(RaftEventType.APPEND_ENTRIES_SENT, term, sentDetails);
+                }
+            }
+        }
+
         AppendEntriesResponse response;
         try {
             response = peerClient.appendEntries(address, request);
         } catch (RestClientException e) {
             log.debug("Node {} got no AppendEntries reply from node {}: {}",
                     properties.getId(), peerId, e.getMessage());
+            synchronized (lock) {
+                if (state.getRole() == RaftRole.LEADER && state.getCurrentTerm() == term
+                        && unreachableAppendPeers.add(peerId)) {
+                    long currentMatch = state.getLeaderMatchIndex().getOrDefault(peerId, -1L);
+                    long currentNext = state.getLeaderNextIndex().getOrDefault(peerId, -1L);
+                    recordAppendEntriesResponseLocked(peerId, request, "NO_REPLY", null, false,
+                            currentMatch, currentMatch, currentNext, currentNext, null, false);
+                }
+            }
             return; // Peer is down or slow. Try again on the next heartbeat.
         }
 
         synchronized (lock) {
+            boolean wasUnreachable = unreachableAppendPeers.remove(peerId);
+            boolean heartbeat = request.entries().isEmpty();
+            boolean firstResponse = appendResponsesAnnounced.add(peerId);
+            boolean logResponse = !heartbeat || !response.success() || firstResponse || wasUnreachable;
+            long previousMatch = state.getLeaderMatchIndex().getOrDefault(peerId, -1L);
+            long previousNext = state.getLeaderNextIndex().getOrDefault(peerId, -1L);
+
             if (response.term() > state.getCurrentTerm()) {
                 // Another node has a higher term. An old leader must step down.
+                if (logResponse) {
+                    recordAppendEntriesResponseLocked(peerId, request, "HIGHER_TERM", response.term(),
+                            response.success(), previousMatch, previousMatch, previousNext, previousNext,
+                            null, wasUnreachable);
+                }
                 log.info("Node {} saw higher term {} from node {}, stepping down",
                         properties.getId(), response.term(), peerId);
-                stepDown(response.term());
+                stepDown(response.term(), REASON_HIGHER_TERM, peerId);
                 return;
             }
             if (state.getRole() != RaftRole.LEADER || state.getCurrentTerm() != term) {
+                if (logResponse) {
+                    recordAppendEntriesResponseLocked(peerId, request, "STALE_TERM", response.term(),
+                            response.success(), previousMatch, previousMatch, previousNext, previousNext,
+                            null, wasUnreachable);
+                }
                 return; // We are no longer the leader of this term.
             }
             // Any reply from a peer in our term proves it still hears us.
@@ -678,12 +871,31 @@ public class RaftNode implements RaftRpcHandler {
                 long matched = request.prevLogIndex() + request.entries().size();
                 Map<Integer, Long> match = new LinkedHashMap<>(state.getLeaderMatchIndex());
                 long oldMatch = match.getOrDefault(peerId, 0L);
+                long newMatch = oldMatch;
                 if (matched > oldMatch) {
                     match.put(peerId, matched);
                     state.setLeaderMatchIndex(match);
+                    newMatch = matched;
                 }
-                next.put(peerId, match.getOrDefault(peerId, 0L) + 1);
+                next.put(peerId, newMatch + 1);
                 state.setLeaderNextIndex(next);
+                if (logResponse) {
+                    recordAppendEntriesResponseLocked(peerId, request, "ACCEPTED", response.term(), true,
+                            oldMatch, newMatch, previousNext, next.getOrDefault(peerId, newMatch + 1),
+                            null, wasUnreachable);
+                }
+                if (matched > oldMatch) {
+                    Map<String, Object> progressDetails = new LinkedHashMap<>();
+                    progressDetails.put("leaderId", properties.getId());
+                    progressDetails.put("peerId", peerId);
+                    progressDetails.put("previousMatchIndex", oldMatch);
+                    progressDetails.put("matchIndex", matched);
+                    progressDetails.put("lastLogIndex", state.getLastLogIndex());
+                    progressDetails.put("lag", Math.max(0L, state.getLastLogIndex() - matched));
+                    progressDetails.put("entries", request.entries().size());
+                    recordEventLocked(RaftEventType.LOG_REPLICATION_PROGRESS,
+                            state.getCurrentTerm(), progressDetails);
+                }
                 advanceCommitIndex();
             } else {
                 // The follower's log did not match. Move nextIndex back using its hint
@@ -695,21 +907,73 @@ public class RaftNode implements RaftRpcHandler {
                     next.put(peerId, hint);
                     state.setLeaderNextIndex(next);
                 }
+                if (logResponse) {
+                    recordAppendEntriesResponseLocked(peerId, request, "REJECTED", response.term(), false,
+                            previousMatch, previousMatch, previousNext, next.getOrDefault(peerId, currentNext),
+                            response.conflictIndex(), wasUnreachable);
+                }
             }
             // A reply in this term may complete reads waiting for this round.
             completeReadyReads();
         }
     }
 
+    /** Publish one leader-side AppendEntries reply (or no reply). Lock held. */
+    private void recordAppendEntriesResponseLocked(
+            int peerId, AppendEntriesRequest request, String outcome, Long responseTerm,
+            boolean success, long previousMatchIndex, long matchIndex, long previousNextIndex,
+            long nextIndex, Long conflictIndex, boolean recovered) {
+        Map<String, Object> details = new LinkedHashMap<>();
+        details.put("leaderId", properties.getId());
+        details.put("peerId", peerId);
+        details.put("outcome", outcome);
+        details.put("success", success);
+        details.put("entries", request.entries().size());
+        details.put("heartbeat", request.entries().isEmpty());
+        details.put("prevLogIndex", request.prevLogIndex());
+        details.put("leaderCommit", request.leaderCommit());
+        if (responseTerm != null) {
+            details.put("responseTerm", responseTerm);
+        }
+        details.put("previousMatchIndex", previousMatchIndex);
+        details.put("matchIndex", matchIndex);
+        details.put("previousNextIndex", previousNextIndex);
+        details.put("nextIndex", nextIndex);
+        if (conflictIndex != null) {
+            details.put("conflictIndex", conflictIndex);
+        }
+        if (recovered) {
+            details.put("recovered", true);
+        }
+        recordEventLocked(RaftEventType.APPEND_ENTRIES_RESPONSE, request.term(), details);
+    }
+
     /** Send one snapshot to a peer and handle the reply. Runs outside the lock. */
     private void installSnapshotToPeer(int peerId, String address, long term, InstallSnapshotRequest request,
                                        long round) {
+        synchronized (lock) {
+            if (state.getRole() == RaftRole.LEADER && state.getCurrentTerm() == term
+                    && snapshotPeersAnnounced.add(peerId)) {
+                Map<String, Object> sentDetails = new LinkedHashMap<>();
+                sentDetails.put("leaderId", properties.getId());
+                sentDetails.put("peerId", peerId);
+                sentDetails.put("snapshotIndex", request.lastIncludedIndex());
+                sentDetails.put("snapshotTerm", request.lastIncludedTerm());
+                recordEventLocked(RaftEventType.SNAPSHOT_SENT, term, sentDetails);
+            }
+        }
+
         InstallSnapshotResponse response;
         try {
             response = peerClient.installSnapshot(address, request);
         } catch (RestClientException e) {
             log.debug("Node {} got no InstallSnapshot reply from node {}: {}",
                     properties.getId(), peerId, e.getMessage());
+            synchronized (lock) {
+                if (state.getRole() == RaftRole.LEADER && state.getCurrentTerm() == term) {
+                    unreachableAppendPeers.add(peerId);
+                }
+            }
             return; // Peer is down or slow. Try again on the next heartbeat.
         }
 
@@ -717,7 +981,7 @@ public class RaftNode implements RaftRpcHandler {
             if (response.term() > state.getCurrentTerm()) {
                 log.info("Node {} saw higher term {} from node {}, stepping down",
                         properties.getId(), response.term(), peerId);
-                stepDown(response.term());
+                stepDown(response.term(), REASON_HIGHER_TERM, peerId);
                 return;
             }
             if (state.getRole() != RaftRole.LEADER || state.getCurrentTerm() != term) {
@@ -728,14 +992,27 @@ public class RaftNode implements RaftRpcHandler {
                 peerAckRound.put(peerId, round);
             }
             if (response.success()) {
+                unreachableAppendPeers.remove(peerId);
                 long index = request.lastIncludedIndex();
                 Map<Integer, Long> match = new LinkedHashMap<>(state.getLeaderMatchIndex());
-                if (index > match.getOrDefault(peerId, 0L)) {
+                long oldMatch = match.getOrDefault(peerId, 0L);
+                if (index > oldMatch) {
                     match.put(peerId, index);
                     state.setLeaderMatchIndex(match);
                     Map<Integer, Long> next = new LinkedHashMap<>(state.getLeaderNextIndex());
                     next.put(peerId, index + 1);
                     state.setLeaderNextIndex(next);
+                    Map<String, Object> progressDetails = new LinkedHashMap<>();
+                    progressDetails.put("leaderId", properties.getId());
+                    progressDetails.put("peerId", peerId);
+                    progressDetails.put("previousMatchIndex", oldMatch);
+                    progressDetails.put("matchIndex", index);
+                    progressDetails.put("lastLogIndex", state.getLastLogIndex());
+                    progressDetails.put("lag", Math.max(0L, state.getLastLogIndex() - index));
+                    progressDetails.put("entries", 0);
+                    progressDetails.put("viaSnapshot", true);
+                    recordEventLocked(RaftEventType.LOG_REPLICATION_PROGRESS,
+                            state.getCurrentTerm(), progressDetails);
                     advanceCommitIndex();
                 }
             }
@@ -843,6 +1120,19 @@ public class RaftNode implements RaftRpcHandler {
         persistMetadata();
         applyCommitted(oldCommitIndex + 1, newCommitIndex);
         maybeTakeSnapshot(newCommitIndex);
+        recordCommitAdvancedLocked(oldCommitIndex, newCommitIndex, false, newCommitIndex - oldCommitIndex);
+    }
+
+    /** Publish a real commit-index move. Lock held. */
+    private void recordCommitAdvancedLocked(long previousCommitIndex, long commitIndex,
+                                            boolean viaSnapshot, long appliedEntries) {
+        Map<String, Object> details = new LinkedHashMap<>();
+        details.put("previousCommitIndex", previousCommitIndex);
+        details.put("commitIndex", commitIndex);
+        details.put("role", state.getRole().name());
+        details.put("viaSnapshot", viaSnapshot);
+        details.put("appliedEntries", Math.max(0L, appliedEntries));
+        recordEventLocked(RaftEventType.COMMIT_INDEX_ADVANCED, state.getCurrentTerm(), details);
     }
 
     /**
@@ -902,7 +1192,7 @@ public class RaftNode implements RaftRpcHandler {
 
             boolean termAdvanced = request.term() > currentTerm;
             if (termAdvanced) {
-                becomeFollower(request.term(), -1);
+                becomeFollower(request.term(), -1, REASON_HIGHER_TERM, request.candidateId());
             }
 
             boolean sameCandidateAskedBefore = state.getVotedFor() == request.candidateId();
@@ -948,39 +1238,73 @@ public class RaftNode implements RaftRpcHandler {
         synchronized (lock) {
             long currentTerm = state.getCurrentTerm();
             if (request.term() < currentTerm) {
+                recordAppendEntriesReceivedLocked(request, false, "stale_term", null, null,
+                        state.getLastLogIndex(), state.getCommitIndex());
                 return new AppendEntriesResponse(currentTerm, false, 0);
             }
 
             boolean termAdvanced = request.term() > currentTerm;
             if (termAdvanced) {
-                becomeFollower(request.term(), request.leaderId());
+                becomeFollower(request.term(), request.leaderId(), REASON_LEADER_CONTACT, request.leaderId());
                 persistMetadata();
             } else {
                 if (state.getRole() != RaftRole.FOLLOWER) {
                     // Same term, but a valid leader exists. Step down (leader or candidate).
-                    becomeFollower(request.term(), request.leaderId());
+                    becomeFollower(request.term(), request.leaderId(), REASON_LEADER_CONTACT, request.leaderId());
                 }
                 state.setLeaderId(request.leaderId());
             }
 
             // A valid AppendEntries from the current leader: reset the election timer.
-            state.setLastHeartbeatTime(System.currentTimeMillis());
+            long now = System.currentTimeMillis();
+            long previousHeartbeatTime = state.getLastHeartbeatTime();
+            boolean heartbeatGap = previousHeartbeatTime > 0
+                    && now - previousHeartbeatTime > properties.getRaft().getElectionTimeoutMaxMs();
+            state.setLastHeartbeatTime(now);
             resetElectionTimer();
 
             if (!raftLog.matches(request.prevLogIndex(), request.prevLogTerm())) {
-                return new AppendEntriesResponse(state.getCurrentTerm(), false, conflictHint(request.prevLogIndex()));
+                long hint = conflictHint(request.prevLogIndex());
+                recordAppendEntriesReceivedLocked(request, false, "log_mismatch", null, hint,
+                        state.getLastLogIndex(), state.getCommitIndex());
+                return new AppendEntriesResponse(state.getCurrentTerm(), false, hint);
             }
 
+            int appended = 0;
             if (!request.entries().isEmpty()) {
                 try {
-                    raftLog.mergeFromLeader(request.entries(), state.getCommitIndex());
+                    appended = raftLog.mergeFromLeader(request.entries(), state.getCommitIndex());
                 } catch (IllegalArgumentException | IllegalStateException e) {
                     log.error("Node {} rejected AppendEntries from node {}: {}",
                             properties.getId(), request.leaderId(), e.getMessage());
-                    return new AppendEntriesResponse(state.getCurrentTerm(), false, raftLog.lastIndex() + 1);
+                    long conflictIndex = raftLog.lastIndex() + 1;
+                    recordAppendEntriesReceivedLocked(request, false, "merge_rejected", null, conflictIndex,
+                            raftLog.lastIndex(), state.getCommitIndex());
+                    return new AppendEntriesResponse(state.getCurrentTerm(), false, conflictIndex);
                 }
             }
             state.setLastLogIndex(raftLog.lastIndex());
+
+            boolean heartbeat = request.entries().isEmpty();
+            boolean shouldRecord = !heartbeat
+                    || state.getCurrentTerm() != loggedHeartbeatTerm
+                    || request.leaderId() != loggedHeartbeatLeaderId
+                    || heartbeatGap;
+            if (shouldRecord) {
+                recordAppendEntriesReceivedLocked(request, true, "ok", appended, null,
+                        state.getLastLogIndex(), state.getCommitIndex());
+            }
+            if (appended > 0) {
+                Map<String, Object> syncedDetails = new LinkedHashMap<>();
+                syncedDetails.put("leaderId", request.leaderId());
+                syncedDetails.put("appendedEntries", appended);
+                syncedDetails.put("entriesReceived", request.entries().size());
+                syncedDetails.put("prevLogIndex", request.prevLogIndex());
+                syncedDetails.put("lastLogIndex", state.getLastLogIndex());
+                recordEventLocked(RaftEventType.FOLLOWER_LOG_SYNCED, state.getCurrentTerm(), syncedDetails);
+            }
+            loggedHeartbeatTerm = state.getCurrentTerm();
+            loggedHeartbeatLeaderId = request.leaderId();
 
             long lastNewIndex = request.prevLogIndex() + request.entries().size();
             if (request.leaderCommit() > state.getCommitIndex()) {
@@ -991,6 +1315,31 @@ public class RaftNode implements RaftRpcHandler {
             }
             return new AppendEntriesResponse(state.getCurrentTerm(), true, -1);
         }
+    }
+
+    /** Publish one follower-side AppendEntries receipt. Lock held. */
+    private void recordAppendEntriesReceivedLocked(
+            AppendEntriesRequest request, boolean success, String outcome, Integer appendedEntries,
+            Long conflictIndex, long lastLogIndex, long commitIndex) {
+        Map<String, Object> details = new LinkedHashMap<>();
+        details.put("leaderId", request.leaderId());
+        details.put("requestTerm", request.term());
+        details.put("prevLogIndex", request.prevLogIndex());
+        details.put("prevLogTerm", request.prevLogTerm());
+        details.put("entries", request.entries().size());
+        details.put("heartbeat", request.entries().isEmpty());
+        details.put("leaderCommit", request.leaderCommit());
+        details.put("success", success);
+        details.put("outcome", outcome);
+        details.put("lastLogIndex", lastLogIndex);
+        details.put("commitIndex", commitIndex);
+        if (appendedEntries != null) {
+            details.put("appendedEntries", appendedEntries);
+        }
+        if (conflictIndex != null) {
+            details.put("conflictIndex", conflictIndex);
+        }
+        recordEventLocked(RaftEventType.APPEND_ENTRIES_RECEIVED, state.getCurrentTerm(), details);
     }
 
     /**
@@ -1016,10 +1365,10 @@ public class RaftNode implements RaftRpcHandler {
                 return new InstallSnapshotResponse(currentTerm, false);
             }
             if (request.term() > currentTerm) {
-                becomeFollower(request.term(), request.leaderId());
+                becomeFollower(request.term(), request.leaderId(), REASON_LEADER_CONTACT, request.leaderId());
                 persistMetadata();
             } else if (state.getRole() != RaftRole.FOLLOWER) {
-                becomeFollower(request.term(), request.leaderId());
+                becomeFollower(request.term(), request.leaderId(), REASON_LEADER_CONTACT, request.leaderId());
             }
             state.setLeaderId(request.leaderId());
             state.setLastHeartbeatTime(System.currentTimeMillis());
@@ -1034,6 +1383,7 @@ public class RaftNode implements RaftRpcHandler {
             latestSnapshot = snapshot;
             raftLog.resetFromSnapshot(snapshot.lastIncludedIndex(), snapshot.lastIncludedTerm());
             state.setSnapshotIndex(snapshot.lastIncludedIndex());
+            long previousCommitIndex = state.getCommitIndex();
             // commitIndex is below the snapshot index here, so no committed entry is skipped.
             state.setCommitIndex(snapshot.lastIncludedIndex());
             // Save metadata before the state machine is rebuilt. If the node stops in between,
@@ -1041,6 +1391,16 @@ public class RaftNode implements RaftRpcHandler {
             persistMetadata();
             stateMachine.restore(snapshot.state(), List.of());
             state.setLastLogIndex(raftLog.lastIndex());
+            Map<String, Object> installedDetails = new LinkedHashMap<>();
+            installedDetails.put("leaderId", request.leaderId());
+            installedDetails.put("snapshotIndex", snapshot.lastIncludedIndex());
+            installedDetails.put("snapshotTerm", snapshot.lastIncludedTerm());
+            installedDetails.put("lastLogIndex", state.getLastLogIndex());
+            installedDetails.put("commitIndex", state.getCommitIndex());
+            recordEventLocked(RaftEventType.SNAPSHOT_INSTALLED, state.getCurrentTerm(), installedDetails);
+            if (state.getCommitIndex() > previousCommitIndex) {
+                recordCommitAdvancedLocked(previousCommitIndex, state.getCommitIndex(), true, 0);
+            }
             log.info("Node {} installed snapshot at index {} (term {}) from node {} ({} log entries kept)",
                     properties.getId(), snapshot.lastIncludedIndex(), snapshot.lastIncludedTerm(),
                     request.leaderId(), raftLog.lastIndex() - raftLog.snapshotIndex());
@@ -1064,6 +1424,14 @@ public class RaftNode implements RaftRpcHandler {
             return lastIndex + 1;
         }
         return Math.max(1, prevLogIndex);
+    }
+
+    // ------------------------------------------------------------------
+    // Event publishing
+    // ------------------------------------------------------------------
+
+    private void recordEventLocked(RaftEventType type, long term, Map<String, Object> details) {
+        state.getEventLog().record(type, term, details);
     }
 
     // ------------------------------------------------------------------

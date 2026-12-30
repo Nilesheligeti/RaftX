@@ -13,6 +13,8 @@ import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayDeque;
@@ -39,6 +41,14 @@ import java.util.regex.Pattern;
  *   GET  /nodes/{1|2|3}/status
  *   GET|PUT|DELETE /nodes/{1|2|3}/kv/{key}
  *
+ * When node lifecycle management is enabled (RAFTX_MANAGE_NODES=true), the
+ * gateway also owns the three child node processes and exposes:
+ *
+ *   GET  /control/status
+ *   POST /nodes/{1|2|3}/stop
+ *   POST /nodes/{1|2|3}/restart
+ *   POST /control/leader-failure
+ *
  * Internal Raft RPCs under /raft/* are never exposed. The gateway also handles
  * CORS for the public console, applies a best-effort per-client rate limit and
  * caps request bodies. It uses only the JDK, so the container image does not
@@ -47,10 +57,12 @@ import java.util.regex.Pattern;
 public final class PublicGateway {
 
     private static final int[] DEFAULT_NODE_PORTS = {8081, 8082, 8083};
-    private static final Set<String> ALLOWED_METHODS = Set.of("GET", "PUT", "DELETE", "OPTIONS");
+    private static final Set<String> PROXY_METHODS = Set.of("GET", "PUT", "DELETE", "OPTIONS");
     private static final Set<String> FORWARDED_RESPONSE_HEADERS = Set.of(
             "content-type", "cache-control", "retry-after");
     private static final Pattern NODE_PATH = Pattern.compile("^/nodes/([123])(/.*)?$");
+    private static final Pattern NODE_CONTROL_PATH =
+            Pattern.compile("^/nodes/([123])/(stop|restart)$");
 
     private final int[] nodePorts;
     private final int maxBodyBytes;
@@ -58,14 +70,18 @@ public final class PublicGateway {
     private final OriginMatcher originMatcher;
     private final SlidingWindowLimiter rateLimiter;
     private final HttpClient httpClient;
+    /** Null when RAFTX_MANAGE_NODES is not enabled. */
+    private final NodeSupervisor supervisor;
 
     PublicGateway(int[] nodePorts, int maxBodyBytes, long proxyTimeoutMs,
-                  OriginMatcher originMatcher, SlidingWindowLimiter rateLimiter) {
+                  OriginMatcher originMatcher, SlidingWindowLimiter rateLimiter,
+                  NodeSupervisor supervisor) {
         this.nodePorts = nodePorts;
         this.maxBodyBytes = maxBodyBytes;
         this.proxyTimeoutMs = proxyTimeoutMs;
         this.originMatcher = originMatcher;
         this.rateLimiter = rateLimiter;
+        this.supervisor = supervisor;
         this.httpClient = HttpClient.newBuilder()
                 .connectTimeout(Duration.ofSeconds(2))
                 .version(HttpClient.Version.HTTP_1_1)
@@ -79,14 +95,16 @@ public final class PublicGateway {
         int rateLimitPer10s = envInt("RAFTX_RATE_LIMIT_PER_10S", 240, 1, 100_000);
         long proxyTimeoutMs = envInt("RAFTX_GATEWAY_TIMEOUT_MS", 8_000, 500, 60_000);
         String origins = env("CORS_ALLOWED_ORIGINS",
-                "http://localhost:*,http://127.0.0.1:*,https://raft-x.vercel.app");
+                "http://localhost:*,http://127.0.0.1:*");
+        NodeSupervisor supervisor = createSupervisor(nodePorts);
 
         PublicGateway gateway = new PublicGateway(
                 nodePorts,
                 maxBodyBytes,
                 proxyTimeoutMs,
                 new OriginMatcher(origins),
-                new SlidingWindowLimiter(rateLimitPer10s, 10_000L));
+                new SlidingWindowLimiter(rateLimitPer10s, 10_000L),
+                supervisor);
 
         HttpServer server = HttpServer.create(new InetSocketAddress("0.0.0.0", port), 0);
         server.createContext("/", gateway::handle);
@@ -95,10 +113,95 @@ public final class PublicGateway {
         Runtime.getRuntime().addShutdownHook(new Thread(() -> {
             server.stop(1);
             executor.shutdownNow();
+            if (supervisor != null) {
+                supervisor.close();
+            }
         }));
         server.start();
         log("RaftX public gateway listening on 0.0.0.0:" + port
                 + " -> nodes " + Arrays.toString(nodePorts));
+        if (supervisor != null) {
+            supervisor.launchAll();
+        } else {
+            log("Node lifecycle management disabled (set RAFTX_MANAGE_NODES=true to manage child nodes)");
+        }
+    }
+
+    private static NodeSupervisor createSupervisor(int[] nodePorts) throws IOException {
+        String manage = env("RAFTX_MANAGE_NODES", "false").toLowerCase(Locale.ROOT);
+        if (!Set.of("true", "1", "yes", "on").contains(manage)) {
+            return null;
+        }
+        Path jar = Path.of(env("RAFT_JAR", "backend/target/raftdb-0.1.0.jar"))
+                .toAbsolutePath()
+                .normalize();
+        if (!Files.isRegularFile(jar)) {
+            throw new IllegalArgumentException("RAFT_JAR does not point to an existing file: " + jar);
+        }
+        Path dataRoot = Path.of(env("RAFT_DATA_DIR", "data")).toAbsolutePath().normalize();
+        Path logRoot = Path.of(env("RAFT_LOG_DIR", "logs")).toAbsolutePath().normalize();
+        String defaultPeers = buildPeers(nodePorts);
+        String peers = env("RAFTX_NODE_PEERS", defaultPeers);
+        List<String> nodeJvmArgs = splitArguments(env("NODE_JAVA_OPTS", ""));
+        long startTimeoutMs = envLong("RAFTX_NODE_START_TIMEOUT_MS", 20_000, 1_000, 120_000);
+        long stopTimeoutMs = envLong("RAFTX_NODE_STOP_TIMEOUT_MS", 5_000, 500, 60_000);
+        NodeSupervisor supervisor = new NodeSupervisor(
+                nodePorts,
+                jar,
+                dataRoot,
+                logRoot,
+                peers,
+                nodeJvmArgs,
+                startTimeoutMs,
+                stopTimeoutMs);
+        log("Node lifecycle management enabled (jar " + jar + ", data " + dataRoot
+                + ", logs " + logRoot + ")");
+        return supervisor;
+    }
+
+    private static String buildPeers(int[] nodePorts) {
+        StringBuilder peers = new StringBuilder();
+        for (int index = 0; index < nodePorts.length; index++) {
+            if (index > 0) {
+                peers.append(',');
+            }
+            peers.append(index + 1).append("@localhost:").append(nodePorts[index]);
+        }
+        return peers.toString();
+    }
+
+    private static List<String> splitArguments(String raw) {
+        List<String> result = new ArrayList<>();
+        if (raw == null || raw.isBlank()) {
+            return result;
+        }
+        StringBuilder current = new StringBuilder();
+        boolean quoted = false;
+        char quoteChar = 0;
+        for (int index = 0; index < raw.length(); index++) {
+            char ch = raw.charAt(index);
+            if (quoted) {
+                if (ch == quoteChar) {
+                    quoted = false;
+                } else {
+                    current.append(ch);
+                }
+            } else if (ch == '"' || ch == '\'') {
+                quoted = true;
+                quoteChar = ch;
+            } else if (Character.isWhitespace(ch)) {
+                if (current.length() > 0) {
+                    result.add(current.toString());
+                    current.setLength(0);
+                }
+            } else {
+                current.append(ch);
+            }
+        }
+        if (current.length() > 0) {
+            result.add(current.toString());
+        }
+        return result;
     }
 
     private void handle(HttpExchange exchange) throws IOException {
@@ -130,6 +233,24 @@ public final class PublicGateway {
                 return;
             }
 
+            ControlRoute controlRoute = ControlRoute.match(rawPath);
+            if (controlRoute != null) {
+                if ("OPTIONS".equals(method)) {
+                    handlePreflight(exchange, origin, sendCors);
+                    return;
+                }
+                if (!rateLimiter.allow(clientKey(exchange), System.currentTimeMillis())) {
+                    exchange.getResponseHeaders().set("Retry-After", "10");
+                    sendJson(exchange, 429,
+                            "{\"error\":\"Rate limit exceeded. Try again in a few seconds.\"}",
+                            sendCors ? origin : null, sendCors);
+                    return;
+                }
+                handleControl(exchange, controlRoute, method,
+                        sendCors ? origin : null, sendCors);
+                return;
+            }
+
             Route route = Route.parse(rawPath, nodePorts);
             if (route == null) {
                 sendJson(exchange, 404, "{\"error\":\"Not found\"}",
@@ -147,7 +268,7 @@ public final class PublicGateway {
                 handlePreflight(exchange, origin, sendCors);
                 return;
             }
-            if (!ALLOWED_METHODS.contains(method)) {
+            if (!PROXY_METHODS.contains(method)) {
                 exchange.getResponseHeaders().set("Allow", "GET, PUT, DELETE, OPTIONS");
                 sendJson(exchange, 405, "{\"error\":\"Method not allowed\"}",
                         sendCors ? origin : null, sendCors);
@@ -187,8 +308,8 @@ public final class PublicGateway {
     private void handlePreflight(HttpExchange exchange, String origin, boolean sendCors)
             throws IOException {
         Headers headers = exchange.getResponseHeaders();
-        headers.set("Allow", "GET, PUT, DELETE, OPTIONS");
-        headers.set("Access-Control-Allow-Methods", "GET, PUT, DELETE, OPTIONS");
+        headers.set("Allow", "GET, POST, PUT, DELETE, OPTIONS");
+        headers.set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS");
         String requestedHeaders = exchange.getRequestHeaders()
                 .getFirst("Access-Control-Request-Headers");
         headers.set("Access-Control-Allow-Headers",
@@ -201,6 +322,123 @@ public final class PublicGateway {
             headers.set("Vary", "Origin, Access-Control-Request-Method, Access-Control-Request-Headers");
         }
         exchange.sendResponseHeaders(204, -1);
+    }
+
+    private void handleControl(HttpExchange exchange, ControlRoute route, String method,
+                               String corsOrigin, boolean sendCors) throws IOException {
+        String allowed = route.method();
+        if (!allowed.equals(method)) {
+            exchange.getResponseHeaders().set("Allow", allowed + ", OPTIONS");
+            sendJson(exchange, 405, "{\"error\":\"Method not allowed\"}", corsOrigin, sendCors);
+            return;
+        }
+        if (route.kind == ControlRoute.Kind.STATUS) {
+            if (supervisor == null) {
+                sendJson(exchange, 200,
+                        "{\"enabled\":false,\"busy\":false,\"activeOperation\":null,"
+                                + "\"nodes\":[],\"message\":\"Node lifecycle control is not "
+                                + "enabled on this gateway. Start it with RAFTX_MANAGE_NODES=true "
+                                + "or run scripts/start-supervised-cluster.sh.\"}",
+                        corsOrigin, sendCors);
+                return;
+            }
+            sendJson(exchange, 200, serializeSnapshot(supervisor.snapshot()), corsOrigin, sendCors);
+            return;
+        }
+        if (supervisor == null) {
+            sendJson(exchange, 503,
+                    errorJson("Node lifecycle control is not enabled on this gateway."),
+                    corsOrigin, sendCors);
+            return;
+        }
+
+        try {
+            NodeSupervisor.ActionResult result;
+            if (route.kind == ControlRoute.Kind.STOP) {
+                result = supervisor.stopNode(route.nodeId);
+            } else if (route.kind == ControlRoute.Kind.RESTART) {
+                result = supervisor.restartNode(route.nodeId);
+            } else {
+                result = supervisor.failLeader();
+            }
+            sendJson(exchange, 200, serializeActionResult(result), corsOrigin, sendCors);
+        } catch (NodeSupervisor.ControlException error) {
+            sendJson(exchange, error.status(), errorJson(error.getMessage()),
+                    corsOrigin, sendCors);
+        } catch (RuntimeException error) {
+            log("Control action failed: " + error);
+            sendJson(exchange, 500, errorJson("Node lifecycle operation failed"),
+                    corsOrigin, sendCors);
+        }
+    }
+
+    private static String serializeSnapshot(NodeSupervisor.Snapshot snapshot) {
+        StringBuilder json = new StringBuilder();
+        json.append("{\"enabled\":true,\"busy\":").append(snapshot.busy());
+        json.append(",\"activeOperation\":");
+        if (snapshot.activeOperation() == null) {
+            json.append("null");
+        } else {
+            json.append('"').append(jsonEscape(snapshot.activeOperation())).append('"');
+        }
+        json.append(",\"nodes\":[");
+        boolean first = true;
+        for (NodeSupervisor.NodeSnapshot node : snapshot.nodes()) {
+            if (!first) {
+                json.append(',');
+            }
+            first = false;
+            json.append("{\"nodeId\":").append(node.nodeId())
+                    .append(",\"port\":").append(node.port())
+                    .append(",\"state\":\"").append(node.state().name()).append("\"}");
+        }
+        json.append("]}");
+        return json.toString();
+    }
+
+    private static String serializeActionResult(NodeSupervisor.ActionResult result) {
+        StringBuilder json = new StringBuilder();
+        json.append("{\"ok\":true,\"action\":\"").append(jsonEscape(result.action()))
+                .append("\",\"nodeId\":").append(result.nodeId())
+                .append(",\"state\":\"").append(result.state().name())
+                .append("\",\"message\":\"").append(jsonEscape(result.message())).append("\"");
+        if (result.leaderId() != null) {
+            json.append(",\"leaderId\":").append(result.leaderId());
+        }
+        if (result.term() != null) {
+            json.append(",\"term\":").append(result.term());
+        }
+        json.append('}');
+        return json.toString();
+    }
+
+    private static String errorJson(String message) {
+        return "{\"error\":\"" + jsonEscape(message) + "\"}";
+    }
+
+    private static String jsonEscape(String value) {
+        if (value == null) {
+            return "";
+        }
+        StringBuilder escaped = new StringBuilder(value.length());
+        for (int index = 0; index < value.length(); index++) {
+            char ch = value.charAt(index);
+            switch (ch) {
+                case '"' -> escaped.append("\\\"");
+                case '\\' -> escaped.append("\\\\");
+                case '\n' -> escaped.append("\\n");
+                case '\r' -> escaped.append("\\r");
+                case '\t' -> escaped.append("\\t");
+                default -> {
+                    if (ch < 0x20) {
+                        escaped.append(String.format("\\u%04x", (int) ch));
+                    } else {
+                        escaped.append(ch);
+                    }
+                }
+            }
+        }
+        return escaped.toString();
     }
 
     /**
@@ -330,12 +568,17 @@ public final class PublicGateway {
     }
 
     private static int envInt(String name, int fallback, int min, int max) {
+        long value = envLong(name, fallback, min, max);
+        return (int) value;
+    }
+
+    private static long envLong(String name, long fallback, long min, long max) {
         String raw = System.getenv(name);
         if (raw == null || raw.isBlank()) {
             return fallback;
         }
         try {
-            int value = Integer.parseInt(raw.trim());
+            long value = Long.parseLong(raw.trim());
             if (value >= min && value <= max) {
                 return value;
             }
@@ -368,6 +611,44 @@ public final class PublicGateway {
 
     private static void log(String message) {
         System.out.println(Instant.now() + " [gateway] " + message);
+    }
+
+    /** One control endpoint routed to the gateway's NodeSupervisor. */
+    private static final class ControlRoute {
+        enum Kind {
+            STATUS,
+            STOP,
+            RESTART,
+            FAIL_LEADER
+        }
+
+        final Kind kind;
+        final int nodeId;
+
+        private ControlRoute(Kind kind, int nodeId) {
+            this.kind = kind;
+            this.nodeId = nodeId;
+        }
+
+        static ControlRoute match(String rawPath) {
+            if ("/control/status".equals(rawPath)) {
+                return new ControlRoute(Kind.STATUS, 0);
+            }
+            if ("/control/leader-failure".equals(rawPath)) {
+                return new ControlRoute(Kind.FAIL_LEADER, 0);
+            }
+            Matcher matcher = NODE_CONTROL_PATH.matcher(rawPath);
+            if (matcher.matches()) {
+                int nodeId = Integer.parseInt(matcher.group(1));
+                Kind kind = "stop".equals(matcher.group(2)) ? Kind.STOP : Kind.RESTART;
+                return new ControlRoute(kind, nodeId);
+            }
+            return null;
+        }
+
+        String method() {
+            return kind == Kind.STATUS ? "GET" : "POST";
+        }
     }
 
     /** One public /nodes/{id}/... URL mapped to one internal node port. */
