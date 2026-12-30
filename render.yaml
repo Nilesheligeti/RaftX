@@ -11,9 +11,11 @@ services:
     healthCheckPath: /healthz
     envVars:
       - key: CORS_ALLOWED_ORIGINS
-        value: http://localhost:*,http://127.0.0.1:*
+        value: http://localhost:*,http://127.0.0.1:*,https://raft-x-abn9.vercel.app
       - key: RAFTX_RATE_LIMIT_PER_10S
         value: "600"
+      - key: RAFTX_NODE_START_TIMEOUT_MS
+        value: "60000"
       - key: NODE_RAFT_HEARTBEAT_MS
         value: "250"
       - key: NODE_RAFT_ELECTION_TIMEOUT_MIN_MS

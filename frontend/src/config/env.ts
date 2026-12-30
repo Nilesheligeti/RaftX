@@ -66,9 +66,10 @@ export const STATUS_TIMEOUT_MS = 2500
 export const KV_TIMEOUT_MS = 8000
 export const CONTROL_POLL_MS = 2000
 export const CONTROL_STATUS_TIMEOUT_MS = 3000
-// A restart can stop a process gracefully and wait up to 20 s for startup,
-// then the gateway reply also crosses the public proxy. Leave generous room.
-export const CONTROL_ACTION_TIMEOUT_MS = 45_000
+// A restart can stop a process gracefully and wait up to 60 s for startup on
+// free-tier CPUs, plus proxy overhead. Leave generous room above the gateway's
+// RAFTX_NODE_START_TIMEOUT_MS.
+export const CONTROL_ACTION_TIMEOUT_MS = 75_000
 
 function gatewayOriginFromNodeUrls(nodeUrls: NodeConfig[]): string | null {
   for (const node of nodeUrls) {
