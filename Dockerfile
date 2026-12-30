@@ -16,19 +16,26 @@ RUN mkdir -p gateway-classes \
 
 FROM eclipse-temurin:17-jre-jammy
 
-RUN useradd --system --create-home --uid 10001 --shell /usr/sbin/nologin raftx
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends curl \
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd --system --create-home --uid 10001 --shell /usr/sbin/nologin raftx
 
 WORKDIR /app
 COPY --from=build /build/backend/target/raftdb-0.1.0.jar /app/raftdb-0.1.0.jar
 COPY --from=build /build/gateway-classes /app/gateway-classes
 COPY scripts/start-container.sh /app/start-container.sh
 
-RUN chmod 0755 /app/start-container.sh \
+RUN sed -i 's/\r$//' /app/start-container.sh \
+    && chmod 0755 /app/start-container.sh \
     && mkdir -p /app/data /app/logs \
     && chown -R raftx:raftx /app
 
 USER raftx
 ENV PORT=10000
 EXPOSE 10000
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=60s --retries=3 \
+    CMD curl -fsS "http://127.0.0.1:${PORT}/healthz" || exit 1
 
 ENTRYPOINT ["/app/start-container.sh"]

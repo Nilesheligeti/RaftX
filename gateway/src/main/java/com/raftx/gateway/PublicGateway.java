@@ -38,8 +38,18 @@ import java.util.regex.Pattern;
  * gateway listens on the platform's single public port ($PORT) and exposes:
  *
  *   GET  /healthz
+ *   GET  /nodes/{1|2|3}/health
  *   GET  /nodes/{1|2|3}/status
  *   GET|PUT|DELETE /nodes/{1|2|3}/kv/{key}
+ *   POST /nodes/{1|2|3}/bank/{create-account|deposit|withdraw|transfer}
+ *   GET  /nodes/{1|2|3}/bank/balance
+ *   POST /nodes/{1|2|3}/cache/entries
+ *   GET|PUT|DELETE /nodes/{1|2|3}/cache/entries/{key}
+ *   POST /nodes/{1|2|3}/ecommerce/{products|stock/update|purchase}
+ *   GET  /nodes/{1|2|3}/ecommerce/products/{productId}[/availability]
+ *   POST /nodes/{1|2|3}/sessions
+ *   GET|PUT|DELETE /nodes/{1|2|3}/sessions/{sessionId}
+ *   POST /nodes/{1|2|3}/sessions/{sessionId}/expire
  *
  * When node lifecycle management is enabled (RAFTX_MANAGE_NODES=true), the
  * gateway also owns the three child node processes and exposes:
@@ -57,7 +67,14 @@ import java.util.regex.Pattern;
 public final class PublicGateway {
 
     private static final int[] DEFAULT_NODE_PORTS = {8081, 8082, 8083};
-    private static final Set<String> PROXY_METHODS = Set.of("GET", "PUT", "DELETE", "OPTIONS");
+    private static final Set<String> GET_ONLY = Set.of("GET");
+    private static final Set<String> POST_ONLY = Set.of("POST");
+    private static final Set<String> GET_PUT_DELETE = Set.of("GET", "PUT", "DELETE");
+    private static final Set<String> PROXY_METHODS = Set.of("GET", "POST", "PUT", "DELETE", "OPTIONS");
+    private static final Set<String> BANK_POST_PATHS = Set.of(
+            "/bank/create-account", "/bank/deposit", "/bank/withdraw", "/bank/transfer");
+    private static final Set<String> ECOMMERCE_POST_PATHS = Set.of(
+            "/ecommerce/products", "/ecommerce/stock/update", "/ecommerce/purchase");
     private static final Set<String> FORWARDED_RESPONSE_HEADERS = Set.of(
             "content-type", "cache-control", "retry-after");
     private static final Pattern NODE_PATH = Pattern.compile("^/nodes/([123])(/.*)?$");
@@ -92,7 +109,7 @@ public final class PublicGateway {
         int port = envInt("PORT", 10000, 1, 65535);
         int[] nodePorts = parseNodePorts(env("RAFTX_NODE_PORTS", "8081,8082,8083"));
         int maxBodyBytes = envInt("RAFTX_MAX_BODY_BYTES", 65_536, 1, 1_048_576);
-        int rateLimitPer10s = envInt("RAFTX_RATE_LIMIT_PER_10S", 240, 1, 100_000);
+        int rateLimitPer10s = envInt("RAFTX_RATE_LIMIT_PER_10S", 600, 1, 100_000);
         long proxyTimeoutMs = envInt("RAFTX_GATEWAY_TIMEOUT_MS", 8_000, 500, 60_000);
         String origins = env("CORS_ALLOWED_ORIGINS",
                 "http://localhost:*,http://127.0.0.1:*");
@@ -268,8 +285,8 @@ public final class PublicGateway {
                 handlePreflight(exchange, origin, sendCors);
                 return;
             }
-            if (!PROXY_METHODS.contains(method)) {
-                exchange.getResponseHeaders().set("Allow", "GET, PUT, DELETE, OPTIONS");
+            if (!route.allowsMethod(method)) {
+                exchange.getResponseHeaders().set("Allow", route.allowHeader());
                 sendJson(exchange, 405, "{\"error\":\"Method not allowed\"}",
                         sendCors ? origin : null, sendCors);
                 return;
@@ -652,7 +669,8 @@ public final class PublicGateway {
     }
 
     /** One public /nodes/{id}/... URL mapped to one internal node port. */
-    private record Route(int nodeId, int nodePort, String backendPath, boolean publicPath) {
+    private record Route(int nodeId, int nodePort, String backendPath,
+                         Set<String> allowedMethods, boolean publicPath) {
         static Route parse(String rawPath, int[] nodePorts) {
             Matcher matcher = NODE_PATH.matcher(rawPath);
             if (!matcher.matches()) {
@@ -663,23 +681,81 @@ public final class PublicGateway {
             if (rest == null || rest.isEmpty()) {
                 rest = "/";
             }
-            String backendPath = null;
-            if ("/status".equals(rest)) {
-                backendPath = "/status";
-            } else if (rest.startsWith("/kv/") && isValidKeySegment(rest.substring(4))) {
-                backendPath = rest;
-            }
-            return new Route(nodeId, nodePorts[nodeId - 1], backendPath, backendPath != null);
+            Set<String> methods = resolveAllowedMethods(rest);
+            boolean allowed = methods != null;
+            return new Route(nodeId, nodePorts[nodeId - 1], allowed ? rest : null,
+                    allowed ? methods : Set.of(), allowed);
         }
 
         boolean isPublicPath() {
             return publicPath;
         }
 
+        boolean allowsMethod(String method) {
+            return PROXY_METHODS.contains(method) && allowedMethods.contains(method);
+        }
+
+        String allowHeader() {
+            List<String> list = new ArrayList<>();
+            for (String candidate : List.of("GET", "POST", "PUT", "DELETE")) {
+                if (allowedMethods.contains(candidate)) {
+                    list.add(candidate);
+                }
+            }
+            list.add("OPTIONS");
+            return String.join(", ", list);
+        }
+
+        private static Set<String> resolveAllowedMethods(String rest) {
+            if ("/status".equals(rest) || "/health".equals(rest) || "/bank/balance".equals(rest)) {
+                return GET_ONLY;
+            }
+            if (rest.startsWith("/kv/") && isValidKeySegment(rest.substring(4))) {
+                return GET_PUT_DELETE;
+            }
+            if (BANK_POST_PATHS.contains(rest) || ECOMMERCE_POST_PATHS.contains(rest)) {
+                return POST_ONLY;
+            }
+            if ("/cache/entries".equals(rest) || "/sessions".equals(rest)) {
+                return POST_ONLY;
+            }
+            if (rest.startsWith("/cache/entries/")
+                    && isValidKeySegment(rest.substring("/cache/entries/".length()))) {
+                return GET_PUT_DELETE;
+            }
+            if (rest.startsWith("/ecommerce/products/")) {
+                String tail = rest.substring("/ecommerce/products/".length());
+                if (isValidKeySegment(tail)) {
+                    return GET_ONLY;
+                }
+                if (tail.endsWith("/availability")) {
+                    String productId = tail.substring(0, tail.length() - "/availability".length());
+                    if (isValidKeySegment(productId)) {
+                        return GET_ONLY;
+                    }
+                }
+                return null;
+            }
+            if (rest.startsWith("/sessions/")) {
+                String tail = rest.substring("/sessions/".length());
+                if (isValidKeySegment(tail)) {
+                    return GET_PUT_DELETE;
+                }
+                if (tail.endsWith("/expire")) {
+                    String sessionId = tail.substring(0, tail.length() - "/expire".length());
+                    if (isValidKeySegment(sessionId)) {
+                        return POST_ONLY;
+                    }
+                }
+                return null;
+            }
+            return null;
+        }
+
         /**
-         * A public KV key must be exactly one path segment. Reject dot segments
-         * and encoded slash/backslash sequences so the proxied path cannot be
-         * normalized into a different backend route such as /raft/*.
+         * A public path parameter must be exactly one path segment. Reject dot
+         * segments and encoded slash/backslash sequences so the proxied path
+         * cannot be normalized into a different backend route such as /raft/*.
          */
         private static boolean isValidKeySegment(String key) {
             if (key.isEmpty() || ".".equals(key) || "..".equals(key)) {

@@ -15,8 +15,16 @@ JAR="${RAFT_JAR:-$APP_DIR/raftdb-0.1.0.jar}"
 GATEWAY_CLASSES="${RAFT_GATEWAY_CLASSES:-$APP_DIR/gateway-classes}"
 DATA_ROOT="${RAFT_DATA_DIR:-$APP_DIR/data}"
 LOG_DIR="${RAFT_LOG_DIR:-$APP_DIR/logs}"
-NODE_JAVA_OPTS="${NODE_JAVA_OPTS:--Xms16m -Xmx72m -XX:MaxMetaspaceSize=64m -XX:ReservedCodeCacheSize=24m -Xss512k -XX:+UseSerialGC -XX:TieredStopAtLevel=1}"
-GATEWAY_JAVA_OPTS="${GATEWAY_JAVA_OPTS:--Xms16m -Xmx64m -XX:+UseSerialGC -XX:TieredStopAtLevel=1}"
+NODE_JAVA_OPTS="${NODE_JAVA_OPTS:--Xms16m -Xmx64m -XX:MaxMetaspaceSize=56m -XX:ReservedCodeCacheSize=20m -Xss512k -XX:+UseSerialGC -XX:TieredStopAtLevel=1}"
+GATEWAY_JAVA_OPTS="${GATEWAY_JAVA_OPTS:--Xms16m -Xmx48m -XX:MaxMetaspaceSize=32m -XX:ReservedCodeCacheSize=16m -Xss512k -XX:+UseSerialGC -XX:TieredStopAtLevel=1}"
+
+# Relaxed Raft timings reduce spurious elections on throttled free-tier CPUs
+# (for example Render's 0.1 vCPU). Override any value via environment variables.
+export NODE_RAFT_HEARTBEAT_MS="${NODE_RAFT_HEARTBEAT_MS:-250}"
+export NODE_RAFT_ELECTION_TIMEOUT_MIN_MS="${NODE_RAFT_ELECTION_TIMEOUT_MIN_MS:-1000}"
+export NODE_RAFT_ELECTION_TIMEOUT_MAX_MS="${NODE_RAFT_ELECTION_TIMEOUT_MAX_MS:-1800}"
+export NODE_RAFT_RPC_TIMEOUT_MS="${NODE_RAFT_RPC_TIMEOUT_MS:-1000}"
+export NODE_RAFT_WRITE_TIMEOUT_MS="${NODE_RAFT_WRITE_TIMEOUT_MS:-5000}"
 
 export PORT="${PORT:-10000}"
 export RAFTX_MANAGE_NODES=1

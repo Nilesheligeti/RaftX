@@ -1,0 +1,33 @@
+# Local production-parity test for the single-container RaftX backend.
+# Mirrors Render Free limits (512 MB RAM, single public gateway port).
+# Usage: docker compose up --build
+services:
+  raftx-backend:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: raftx-backend:local
+    ports:
+      - "10000:10000"
+    environment:
+      PORT: "10000"
+      CORS_ALLOWED_ORIGINS: "http://localhost:*,http://127.0.0.1:*"
+      RAFTX_RATE_LIMIT_PER_10S: "600"
+      NODE_RAFT_HEARTBEAT_MS: "250"
+      NODE_RAFT_ELECTION_TIMEOUT_MIN_MS: "1000"
+      NODE_RAFT_ELECTION_TIMEOUT_MAX_MS: "1800"
+      NODE_RAFT_RPC_TIMEOUT_MS: "1000"
+      NODE_RAFT_WRITE_TIMEOUT_MS: "5000"
+    volumes:
+      - raftx-data:/app/data
+    mem_limit: 512m
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:10000/healthz"]
+      interval: 30s
+      timeout: 5s
+      start_period: 60s
+      retries: 3
+
+volumes:
+  raftx-data:
